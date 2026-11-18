@@ -1386,8 +1386,21 @@ def test_zone_signal_uses_fixed_10pct_stop_and_small_tps(monkeypatch):
     monkeypatch.setattr(sig, "_find_directional_zone", lambda direction, cur_l, cur_h, cur_c, demand, supply: forced_zone if direction == "LONG" else None)
     monkeypatch.setattr(sig, "_nearest_opposing_level", lambda direction, entry, active_demand, active_supply, frame, idx: {"price": 130.0, "source": "supply_zone"} if direction == "LONG" else {"price": 70.0, "source": "demand_zone"})
 
-    _, _, _, emitted = sig.generate_zone_signals(df, symbol="TEST-USDT", mode="live")
+    baseline_df, baseline_supply, baseline_demand, emitted = sig.generate_zone_signals(
+        df, symbol="TEST-USDT", mode="live"
+    )
+    fast_df, fast_supply, fast_demand, omitted = sig.generate_zone_signals(
+        df, symbol="TEST-USDT", mode="live", production_zones_only=True
+    )
     assert emitted
+    assert omitted == []
+    assert baseline_supply == fast_supply
+    assert baseline_demand == fast_demand
+    pd.testing.assert_series_equal(baseline_df["atr50"], fast_df["atr50"])
+    for column in ("timestamp", "open", "high", "low", "close", "volume"):
+        pd.testing.assert_series_equal(baseline_df[column], fast_df[column])
+    assert {"atr30", "vol_sma20", "body_atr", "range_atr", "pine_buy", "pine_sell"}.issubset(baseline_df.columns)
+    assert not ({"atr30", "vol_sma20", "body_atr", "range_atr", "pine_buy", "pine_sell"} & set(fast_df.columns))
     latest = emitted[-1]
     assert latest["confirmation"]["zone_touch"] is True
     assert latest["risk_model"]["sl_source"] == "fixed_percent_from_entry"
@@ -1401,6 +1414,63 @@ def test_zone_signal_uses_fixed_10pct_stop_and_small_tps(monkeypatch):
     assert abs(latest["tp1_rr"] - 0.3) < 1e-9
     assert abs(latest["tp2_rr"] - 0.6) < 1e-9
     assert latest["sl"] < 110.0
+
+
+def test_production_zones_only_keeps_5m_execution_signal_identical(monkeypatch):
+    import numpy as np
+    import pandas as pd
+    import run_once
+    from event_engine.signals import generate_zone_signals
+
+    n = 120
+    timestamps = pd.date_range("2026-01-01", periods=n, freq="h", tz="UTC")
+    close = pd.Series(100.0 + np.sin(np.arange(n) / 5.0) * 2.0)
+    candles = pd.DataFrame({
+        "timestamp": timestamps,
+        "close_time": timestamps + pd.Timedelta(hours=1),
+        "open": close,
+        "high": close + 1.0,
+        "low": close - 1.0,
+        "close": close,
+        "volume": 1000.0,
+    })
+    baseline_df, _, _, _ = generate_zone_signals(candles, symbol="TEST-USDT", mode="historical")
+    production_df, _, _, _ = generate_zone_signals(
+        candles, symbol="TEST-USDT", mode="historical", production_zones_only=True,
+    )
+
+    # Keep obstacle selection fixed so this test isolates the 1H DataFrame
+    # contract passed into the actual 5m execution-signal builder.
+    monkeypatch.setattr(
+        run_once, "_nearest_opposing_level",
+        lambda *_args, **_kwargs: {"price": 130.0, "source": "test"},
+    )
+    zone = {
+        "top": 100.5, "btm": 99.5, "poi": 100.0, "start": 80,
+        "origin_ts_ms": int(timestamps[80].timestamp() * 1000), "zone_id": "ZID_TEST",
+    }
+    opposing_zone = {
+        "top": 130.0, "btm": 128.0, "poi": 129.0, "start": 80,
+        "origin_ts_ms": int(timestamps[80].timestamp() * 1000), "zone_id": "ZID_OPPOSING",
+    }
+    trigger_ts = timestamps[-1] + pd.Timedelta(hours=1)
+    trigger_bar = pd.Series({
+        "timestamp": trigger_ts, "close_time": trigger_ts + pd.Timedelta(minutes=5),
+        "open": 100.0, "high": 100.6, "low": 99.4, "close": 100.0, "volume": 1500.0,
+    })
+    previous_bar = pd.Series({
+        "timestamp": trigger_ts - pd.Timedelta(minutes=5),
+        "open": 99.9, "high": 100.1, "low": 99.8, "close": 100.0, "volume": 1000.0,
+    })
+    baseline_signal = run_once._build_5m_zone_signal(
+        "TEST-USDT", "LONG", zone, trigger_bar, previous_bar,
+        baseline_df, [zone], [opposing_zone], {"visit_id": "VISIT_TEST"},
+    )
+    production_signal = run_once._build_5m_zone_signal(
+        "TEST-USDT", "LONG", zone, trigger_bar, previous_bar,
+        production_df, [zone], [opposing_zone], {"visit_id": "VISIT_TEST"},
+    )
+    assert production_signal == baseline_signal
 
 
 def test_targets_are_fixed_3pct_6pct_and_9pct_from_entry():

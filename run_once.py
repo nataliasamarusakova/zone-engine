@@ -5648,7 +5648,7 @@ def main() -> None:
     analysis_meta = {str(item["bingx_symbol"]): item for item in analysis_universe}
     crypto_n = sum(1 for x in analysis_universe if str(x.get("asset_class")).upper() == "CRYPTO")
     equity_n = sum(1 for x in analysis_universe if str(x.get("asset_class")).upper() == "EQUITY")
-    log.info("[SCAN] Eligible symbols: %d | crypto=%d equity=%d | strategy_mode=ZONE_1H_5M_%s | universe_mode=%s | diagnostics_mode=%s", len(symbols), crypto_n, equity_n, ZONE_TRIGGER_MODE.upper(), "FUNDAMENTAL_150" if FUNDAMENTAL_WHITELIST_ENABLED else "ALL_ACTIVE_BINGX", DIAGNOSTICS_MODE)
+    log.info("[SCAN] Eligible symbols: %d | crypto=%d equity=%d | strategy_mode=ZONE_1H_5M_%s | universe_mode=%s | 1h_diagnostics=disabled_production_zones_only", len(symbols), crypto_n, equity_n, ZONE_TRIGGER_MODE.upper(), "FUNDAMENTAL_150" if FUNDAMENTAL_WHITELIST_ENABLED else "ALL_ACTIVE_BINGX")
     if not symbols:
         log.error("[SCAN] No eligible symbols for signal scan")
 
@@ -5755,7 +5755,9 @@ def main() -> None:
                     "error": f"insufficient_1h_candles:{len(bars)}<{min_bars}", "signals": [],
                 }
 
-            df, supply, demand, signals = generate_zone_signals(pd.DataFrame(bars), symbol=symbol, mode=DIAGNOSTICS_MODE)
+            df, supply, demand, _ = generate_zone_signals(
+                pd.DataFrame(bars), symbol=symbol, mode=DIAGNOSTICS_MODE, production_zones_only=True,
+            )
             # The provider payload may include the still-forming 1H candle. The
             # strategy drops it before counting MIN_BARS, so classify a 70-raw / 69-closed
             # history as insufficient data rather than misleadingly reporting "no zones".

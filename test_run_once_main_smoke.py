@@ -137,11 +137,13 @@ def test_main_scans_one_symbol_and_applies_existing_safety_gates_before_dispatch
         lambda _symbol, interval="1h", **_kwargs: raw_five_min_bars if interval == "5m" else raw_bars,
     )
     monkeypatch.setattr(run_once, "fetch_24h_ticker", lambda _symbol: {"lastPrice": "100.0"})
-    monkeypatch.setattr(
-        run_once,
-        "generate_zone_signals",
-        lambda *_args, **_kwargs: (frame.copy(), [], [{"top": 101.0, "btm": 99.0}], []),
-    )
+    generate_options = []
+
+    def fake_generate_zone_signals(*_args, **kwargs):
+        generate_options.append(dict(kwargs))
+        return frame.copy(), [], [{"top": 101.0, "btm": 99.0}], []
+
+    monkeypatch.setattr(run_once, "generate_zone_signals", fake_generate_zone_signals)
     monkeypatch.setattr(run_once, "_process_5m_zone_visits", lambda **_kwargs: (
         [dict(signal)],
         {"version": run_once.ZONE_VISIT_STATE_VERSION, "zones": {}},
@@ -184,6 +186,7 @@ def test_main_scans_one_symbol_and_applies_existing_safety_gates_before_dispatch
     run_once.main()
 
     assert len(saved_scans) == 1
+    assert generate_options and all(item.get("production_zones_only") is True for item in generate_options)
     assert len(dispatched) == (1 if expected_dispatch else 0)
     if expected_dispatch:
         assert dispatched[0]["event_id"] == signal["event_id"]
