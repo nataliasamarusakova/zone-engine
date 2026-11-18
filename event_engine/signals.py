@@ -970,21 +970,34 @@ def generate_zone_signals(
     df: pd.DataFrame,
     symbol: str = "",
     mode: Literal["historical", "live"] = "live",
+    *,
+    production_zones_only: bool = False,
 ) -> tuple[pd.DataFrame, list[dict], list[dict], list[dict]]:
-    """Zone-first strategy: trade fresh Demand/Supply touches, no ALMA required."""
+    """Build active 1H zones and, by default, historical diagnostics/signals.
+
+    ``production_zones_only`` is the narrow runtime fast path used by the 5m
+    execution engine. It preserves the normalized candle frame, ATR50 values,
+    and the exact active Supply/Demand zone walk, but skips the independent
+    historical 1H signal/ALMA diagnostic layer. The production caller creates
+    its executable candidates separately from closed 5m zone visits. The
+    default remains fully backward compatible for diagnostics and tests.
+    """
     df = _drop_incomplete_1h(df)
     if len(df) < MIN_BARS:
         return df, [], [], []
 
     df["atr50"] = calc_atr(df, 50)
-    df["atr30"] = calc_atr(df, 30)
-    df["vol_sma20"] = df["volume"].rolling(20, min_periods=20).mean()
-    df["body_atr"] = (df["close"] - df["open"]).abs() / df["atr50"].replace(0, np.nan)
-    df["range_atr"] = (df["high"] - df["low"]) / df["atr50"].replace(0, np.nan)
+    if not production_zones_only:
+        # These columns support the optional historical 1H signal/diagnostic
+        # output. They are not inputs to 1H zone construction or 5m execution.
+        df["atr30"] = calc_atr(df, 30)
+        df["vol_sma20"] = df["volume"].rolling(20, min_periods=20).mean()
+        df["body_atr"] = (df["close"] - df["open"]).abs() / df["atr50"].replace(0, np.nan)
+        df["range_atr"] = (df["high"] - df["low"]) / df["atr50"].replace(0, np.nan)
 
-    # Keep ALMA columns available for diagnostics/backward-compatible analytics,
-    # but they are deliberately NOT an entry condition in this version.
-    df = _attach_exact_alternate_series(df, mode=mode)
+        # Keep ALMA columns available for diagnostics/backward-compatible analytics,
+        # but they are deliberately NOT an entry condition in this version.
+        df = _attach_exact_alternate_series(df, mode=mode)
 
     # Columns are immutable during the zone walk. Cache their values once rather
     # than doing tens of thousands of DataFrame.loc scalar lookups. Both
@@ -997,9 +1010,10 @@ def generate_zone_signals(
     closes = df["close"].to_numpy(dtype=float, copy=False)
     volumes = df["volume"].to_numpy(dtype=float, copy=False)
     atr50_values = df["atr50"].to_numpy(dtype=float, copy=False)
-    vol_sma20_values = df["vol_sma20"].to_numpy(dtype=float, copy=False)
-    body_atr_values = df["body_atr"].to_numpy(dtype=float, copy=False)
-    range_atr_values = df["range_atr"].to_numpy(dtype=float, copy=False)
+    if not production_zones_only:
+        vol_sma20_values = df["vol_sma20"].to_numpy(dtype=float, copy=False)
+        body_atr_values = df["body_atr"].to_numpy(dtype=float, copy=False)
+        range_atr_values = df["range_atr"].to_numpy(dtype=float, copy=False)
 
     active_supply: list[dict[str, Any]] = []
     active_demand: list[dict[str, Any]] = []
@@ -1034,6 +1048,12 @@ def generate_zone_signals(
         close = float(closes[i])
         active_supply = [z for z in active_supply if close < float(z["top"])]
         active_demand = [z for z in active_demand if close > float(z["btm"])]
+        if production_zones_only:
+            # The live 5m state machine is the sole production trigger path.
+            # Zone creation, break invalidation and final active-zone state are
+            # already updated above; the remaining 1H historical signal walk
+            # is independent and intentionally omitted in this mode.
+            continue
         cur_l, cur_h, cur_c, cur_o = float(lows[i]), float(highs[i]), float(closes[i]), float(opens[i])
 
         demand_zone = _find_directional_zone("LONG", cur_l, cur_h, cur_c, active_demand, active_supply) if atr_valid else None
