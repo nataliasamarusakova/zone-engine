@@ -29,11 +29,13 @@ from event_engine.bingx import (
     get_open_protection_directional,
     cancel_order,
     fetch_klines,
+    fetch_mark_price_klines,
     to_bx_symbol,
     get_contract,
     close_position_market,
     _format_price,
     _format_qty,
+    _current_close_price,
     _request,
     ORDER_PATH,
     POSITION_PATH,
@@ -48,7 +50,7 @@ from event_engine.bingx import (
     thread_local_retry_session,
 )
 from event_engine.telegram import send as send_tg
-from event_engine import request_metrics, telemetry
+from event_engine import request_metrics, telemetry, research
 from event_engine.state_validation import validate_active_trade_record
 
 log = logging.getLogger("event_engine.tracker")
@@ -123,20 +125,24 @@ def _record_tracker_elapsed(timings: dict[str, dict[str, float]], name: str, ela
 
 def _fetch_tp_evidence_timed(
     symbol: str, order_id: str, entry_ts: int, phase_name: str,
-    client_order_id: str | None = None,
+    client_order_id: str | None = None, include_fill_history: bool = True,
 ) -> tuple[dict | None, float, Exception | None]:
     """Fetch one read-only TP status in a worker with isolated retry/session context."""
     started = time.perf_counter() if request_metrics.enabled() else None
     try:
         with request_metrics.phase(phase_name), request_metrics.symbol_context(symbol), thread_local_retry_session():
+            evidence_kwargs = {} if include_fill_history else {"include_fill_history": False}
             if client_order_id:
                 value = _get_order_execution_evidence(
                     symbol, order_id, entry_ts=entry_ts, client_order_id=client_order_id,
+                    **evidence_kwargs,
                 )
             else:
                 # Preserve compatibility with callers/test doubles that implement
-                # the historical signature when no fallback identity is supplied.
-                value = _get_order_execution_evidence(symbol, order_id, entry_ts=entry_ts)
+                # the historical signature when the full evidence path is enabled.
+                value = _get_order_execution_evidence(
+                    symbol, order_id, entry_ts=entry_ts, **evidence_kwargs,
+                )
         elapsed = max(0.0, time.perf_counter() - started) if started is not None else 0.0
         return value, elapsed, None
     except Exception as exc:
@@ -2263,6 +2269,7 @@ def _move_sl_to_break_even(
                 "side": restore_side,
                 "positionSide": position_side_param(direction),
                 "type": "STOP_MARKET",
+                "workingType": "MARK_PRICE",
                 "stopPrice": _format_price(old_sl_price, price_precision),
                 "quantity": _format_qty(qty, precision),
                 "clientOrderId": f"EVT_BE_RST_{trade_token}",
@@ -2316,7 +2323,19 @@ def _move_sl_to_break_even(
                 "[TRACKER] BE move failed for %s %s: %s; original SL remains verified.",
                 direction, symbol, error,
             )
-            _notify_be_failure(symbol, direction, f"{error}; old_sl=verified", event_id=trade_id or "")
+            market_price = _current_close_price(symbol)
+            be_already_crossed = bool(
+                market_price is not None
+                and ((direction == "LONG" and market_price <= entry_price)
+                     or (direction == "SHORT" and market_price >= entry_price))
+            )
+            if be_already_crossed:
+                log.warning(
+                    "[BE_FAILURE_NOTIFY_SUPPRESSED] event=%s %s %s market=%s entry=%s old_sl=verified",
+                    trade_id or "", symbol, direction, market_price, entry_price,
+                )
+            else:
+                _notify_be_failure(symbol, direction, f"{error}; old_sl=verified", event_id=trade_id or "")
             return {
                 "status": "error",
                 "error": error,
@@ -2370,6 +2389,7 @@ def _move_sl_to_break_even(
         "side": sl_side,
         "positionSide": position_side_param(direction),
         "type": "STOP_MARKET",
+        "workingType": "MARK_PRICE",
         "stopPrice": _format_price(entry_price, price_precision),
         "quantity": _format_qty(qty, precision),
         "clientOrderId": be_client_id,
@@ -2688,61 +2708,100 @@ def _calc_realized_rr(pnl_pct: float, risk_pct: float | None) -> float | None:
     return pnl_pct / risk_pct
 
 
-def _update_mfe_mae(trade: dict, candles: list[dict]) -> None:
-    if not candles:
-        return
+def _mfe_mae_fetch_limit(trade: dict, stream_key: str, *, interval_minutes: int = 1, now_ms: int | None = None) -> int:
+    """Fetch only the missing lookback, capped at BingX's 1440-bar maximum."""
+    now_ms = int(now_ms or time.time() * 1000)
+    last_ms = int(_safe_float(trade.get(f"mfe_mae_last_{stream_key}_close_time"), 0.0))
+    entry_ms = int(_safe_float(trade.get("entry_ts"), 0.0))
+    anchor = last_ms if last_ms > 0 else entry_ms
+    if anchor <= 0:
+        return 1440
+    missing_minutes = max(1, int(math.ceil(max(0, now_ms - anchor) / (60_000 * max(1, interval_minutes)))))
+    return max(1, min(1440, missing_minutes + 2))
+
+
+def _update_mfe_mae(
+    trade: dict, candles: list[dict], *,
+    mark_price_candles: list[dict] | None = None,
+    mark_price_5m_candles: list[dict] | None = None,
+) -> None:
+    """Update contract and MARK_PRICE excursion stats without cross-source substitution."""
     entry_price = _safe_float(trade.get("entry_price"))
     direction = str(trade.get("direction", "LONG")).upper()
     entry_ts = int(_safe_float(trade.get("entry_ts"), 0.0))
     if entry_price <= 0:
         return
-    peak = _safe_float(trade.get("peak_pnl_pct", 0.0))
-    mae = _safe_float(trade.get("mae_pct", 0.0))
-    drawdown = _safe_float(trade.get("max_drawdown_pct", 0.0))
-    for candle in sorted(candles, key=lambda x: int(_safe_float(x.get("open_time"), x.get("close_time", 0)))):
-        open_ts = int(_safe_float(candle.get("open_time"), 0.0))
-        close_ts = int(_safe_float(candle.get("close_time"), 0.0))
-        close = _safe_float(candle.get("close"), 0.0)
-        # Ignore candles that definitively closed before entry. If entry overlaps
-        # the candle, OHLC cannot tell whether its extremes were pre- or post-fill.
-        # The close is a known post-entry observation, so use it for this candle
-        # instead of discarding all movement or attributing unknown extremes.
-        overlapping_entry_candle = bool(entry_ts and open_ts and open_ts < entry_ts and close_ts > entry_ts)
-        timestamp_ambiguous_candle = bool(entry_ts and not open_ts and close_ts > entry_ts)
-        if entry_ts and ((close_ts and close_ts <= entry_ts) or ((open_ts and open_ts < entry_ts) and close_ts <= 0)):
-            continue
-        if overlapping_entry_candle or timestamp_ambiguous_candle:
-            if close <= 0:
-                continue
-            high = low = close
-        else:
-            high = _safe_float(candle.get("high"), 0.0)
-            low = _safe_float(candle.get("low"), 0.0)
-        if high <= 0 or low <= 0:
-            continue
-        if direction == "LONG":
-            favorable = (high - entry_price) / entry_price * 100.0
-            adverse = (low - entry_price) / entry_price * 100.0
-        else:
-            favorable = (entry_price - low) / entry_price * 100.0
-            adverse = (entry_price - high) / entry_price * 100.0
-        prior_peak = peak
-        peak = max(peak, favorable)
-        mae = min(mae, adverse)
-        drawdown = min(drawdown, adverse - max(prior_peak, favorable))
 
-        risk_pct = _derive_planned_risk_pct(trade)
-        if risk_pct and risk_pct > 0:
-            milestones = trade.setdefault("mfe_milestones_r", {})
-            favorable_r = favorable / risk_pct
+    tp1_ts = _tp1_fill_timestamp_ms(trade, 0)
+    milestones = (1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0)
+    streams = (
+        ("contract_1m", candles, "contract_mfe_pct", "contract_mae_pct"),
+        ("mark_price_1m", mark_price_candles or [], "mark_price_mfe_pct", "mark_price_mae_pct"),
+        ("mark_price_5m", mark_price_5m_candles or [], "mark_price_5m_mfe_pct", "mark_price_5m_mae_pct"),
+    )
+    for stream_key, stream_candles, mfe_key, mae_key in streams:
+        if not stream_candles:
+            continue
+        peak = _safe_float(trade.get(mfe_key, trade.get("peak_pnl_pct", 0.0) if stream_key == "contract_1m" else 0.0))
+        adverse_min = _safe_float(trade.get(mae_key, trade.get("mae_pct", 0.0) if stream_key == "contract_1m" else 0.0))
+        milestone_state = trade.setdefault(f"mfe_milestones_pct_{stream_key}", {})
+        last_close_ms = int(_safe_float(trade.get(f"mfe_mae_last_{stream_key}_close_time"), 0.0))
+        for candle in sorted(stream_candles, key=lambda x: int(_safe_float(x.get("open_time"), x.get("close_time", 0)))):
+            open_ts = int(_safe_float(candle.get("open_time"), 0.0))
+            close_ts = int(_safe_float(candle.get("close_time"), 0.0))
+            if close_ts and close_ts <= last_close_ms:
+                continue
+            close = _safe_float(candle.get("close"), 0.0)
+            overlapping_entry = bool(entry_ts and open_ts and open_ts < entry_ts and close_ts > entry_ts)
+            if entry_ts and close_ts and close_ts <= entry_ts:
+                continue
+            if overlapping_entry:
+                if close <= 0:
+                    continue
+                high = low = close
+            else:
+                high = _safe_float(candle.get("high"), 0.0)
+                low = _safe_float(candle.get("low"), 0.0)
+            if high <= 0 or low <= 0:
+                continue
+            if direction == "LONG":
+                favorable = (high / entry_price - 1.0) * 100.0
+                adverse = (low / entry_price - 1.0) * 100.0
+            else:
+                favorable = (1.0 - low / entry_price) * 100.0
+                adverse = (1.0 - high / entry_price) * 100.0
+            peak = max(peak, favorable)
+            adverse_min = min(adverse_min, adverse)
+            phase = "after_tp1" if tp1_ts > 0 and close_ts >= tp1_ts else "before_tp1"
             observed_ts = close_ts or open_ts
-            for threshold in (0.25, 0.50, 1.00, 2.00):
-                key = f"{threshold:.2f}"
-                if favorable_r >= threshold and key not in milestones:
-                    milestones[key] = observed_ts
-    trade["peak_pnl_pct"] = peak
-    trade["mae_pct"] = mae
-    trade["max_drawdown_pct"] = drawdown
+            for threshold in milestones:
+                if favorable >= threshold:
+                    key = f"{threshold:.1f}"
+                    phase_state = milestone_state.setdefault(key, {})
+                    phase_state.setdefault(phase, observed_ts)
+            if stream_key == "contract_1m":
+                risk_pct = _derive_planned_risk_pct(trade)
+                if risk_pct and risk_pct > 0:
+                    r_milestones = trade.setdefault("mfe_milestones_r", {})
+                    favorable_r = favorable / risk_pct
+                    for threshold in (0.25, 0.50, 1.00, 2.00):
+                        if favorable_r >= threshold:
+                            r_milestones.setdefault(f"{threshold:.2f}", observed_ts)
+            if close_ts > last_close_ms:
+                last_close_ms = close_ts
+        trade[mfe_key] = peak
+        trade[mae_key] = adverse_min
+        if last_close_ms > 0:
+            trade[f"mfe_mae_last_{stream_key}_close_time"] = last_close_ms
+        if stream_key == "contract_1m":
+            # Keep legacy fields as contract-price aliases for downstream consumers.
+            trade["peak_pnl_pct"] = peak
+            trade["mae_pct"] = adverse_min
+            trade["contract_mfe_pct"] = peak
+            trade["contract_mae_pct"] = adverse_min
+            drawdown = _safe_float(trade.get("max_drawdown_pct", 0.0))
+            trade["max_drawdown_pct"] = min(drawdown, adverse_min - peak)
+
 
 def _get_filled_order(
     symbol: str, order_id: str | None, client_order_id: str | None = None,
@@ -2763,6 +2822,7 @@ def _get_order_execution_evidence(
     *,
     entry_ts: int | None = None,
     client_order_id: str | None = None,
+    include_fill_history: bool = True,
 ) -> dict | None:
     """Return order status enriched with actual fill-history evidence when needed.
 
@@ -2804,6 +2864,14 @@ def _get_order_execution_evidence(
         # Preserve exchange/API errors for the caller's telemetry path.
         return info
     if status not in {"FILLED", "PARTIALLY_FILLED"}:
+        return info
+    if not include_fill_history:
+        # Pre-scan still observes exchange order status/executedQty so TP1 can
+        # trigger immediate BE protection. Detailed fill rows, exact timestamps,
+        # fees and PnL are deferred to final_tracker after the entry scan.
+        info["execution_evidence_source"] = "ORDER_STATUS_ONLY"
+        info["fill_history_status"] = "DEFERRED_TO_FINAL_TRACKER"
+        info["fill_history"] = []
         return info
 
     now_ms = int(time.time() * 1000)
@@ -2992,12 +3060,29 @@ def _collect_trade_fill_accounting(trade: dict, now_ms: int) -> dict[str, Any]:
 
     order_client_ids: dict[str, str] = {}
     entry_order = trade.get("entry_order") if isinstance(trade.get("entry_order"), dict) else {}
-    for key in ("order_id", "orderId", "orderID"):
-        if entry_order.get(key):
-            order_id_value = str(entry_order[key])
-            order_roles[order_id_value] = "ENTRY"
-            if entry_order.get("client_order_id") or entry_order.get("clientOrderId"):
-                order_client_ids[order_id_value] = str(entry_order.get("client_order_id") or entry_order.get("clientOrderId"))
+    entry_client_id = str(entry_order.get("client_order_id") or entry_order.get("clientOrderId") or "").strip()
+    entry_order_id = next((str(entry_order[key]) for key in ("order_id", "orderId", "orderID") if entry_order.get(key)), "")
+    if entry_order_id:
+        order_roles[entry_order_id] = "ENTRY"
+        if entry_client_id:
+            order_client_ids[entry_order_id] = entry_client_id
+    elif entry_client_id:
+        # Resolve the exchange order identity by clientOrderId before asking for
+        # fill history, whose orderId filter is system-ID based.
+        if credentials_available():
+            try:
+                resolved_entry = get_order(symbol, client_order_id=entry_client_id)
+            except Exception as exc:
+                resolved_entry = {"status": "error", "error": f"{type(exc).__name__}:{exc}"}
+            resolved_id = str((resolved_entry or {}).get("order_id") or "").strip()
+            if isinstance(resolved_entry, dict) and resolved_entry.get("status") == "ok" and resolved_id:
+                order_roles[resolved_id] = "ENTRY"
+                order_client_ids[resolved_id] = entry_client_id
+            else:
+                log.warning(
+                    "[TRACKER_FILL_ACCOUNTING] entry orderId missing and clientOrderId resolution unavailable event=%s clientOrderId=%s error=%s",
+                    trade.get("event_id"), entry_client_id, (resolved_entry or {}).get("error"),
+                )
 
     setup = trade.get("setup") if isinstance(trade.get("setup"), dict) else {}
     protection_result = setup.get("protection_result") if isinstance(setup.get("protection_result"), dict) else {}
@@ -4135,7 +4220,11 @@ def _entry_remainder_unverified(trade: dict[str, Any]) -> bool:
     return flag and str(state.get("status", "")).lower() != "settled"
 
 
-def update_active_trades(*, position_snapshot: list[dict] | None = None) -> None:
+def update_active_trades(
+    *, position_snapshot: list[dict] | None = None,
+    capture_metrics: bool = True,
+    enrich_fill_history: bool = True,
+) -> None:
     tracker_perf_started = time.perf_counter() if request_metrics.enabled() else None
     tracker_timings: dict[str, dict[str, float]] = {}
     # Reconciliation is a live-state operation. Once the engine has reached this
@@ -4175,6 +4264,7 @@ def update_active_trades(*, position_snapshot: list[dict] | None = None) -> None
         try:
             symbol = str(trade.get("symbol", ""))
             direction = _normalize_direction(trade.get("direction", ""))
+            persisted_exit_reason = str(trade.get("exit_reason") or "").strip().upper()
             entry_price = _safe_float(trade.get("entry_price"))
             init_qty = abs(_safe_float(trade.get("initial_qty")))
             rem_qty = max(0.0, _safe_float(trade.get("remaining_qty")))
@@ -4306,19 +4396,52 @@ def update_active_trades(*, position_snapshot: list[dict] | None = None) -> None
                     entry_ts,
                     request_metrics.current_phase(),
                     str(first_tp.get("client_order_id") or "") or None,
+                    enrich_fill_history,
                 )
 
             cur_price = entry_price
-            try:
-                k1m = _timed_tracker_call(tracker_timings, "kline_1m", fetch_klines, symbol, "1m", limit=60)
-                if k1m:
-                    cur_price = _safe_float(k1m[-1].get("close"), entry_price)
-                    _update_mfe_mae(trade, k1m)
-            except Exception as exc:
-                log.warning("[TRACKER] Kline fetch error for %s: %s", symbol, exc)
-
-            current_pnl = _calc_trade_pnl_pct(entry_price, cur_price, direction)
-            trade["current_pnl_pct"] = current_pnl
+            k1m: list[dict] = []
+            mark1m: list[dict] = []
+            mark5m: list[dict] = []
+            if capture_metrics:
+                try:
+                    k1m = _timed_tracker_call(
+                        tracker_timings, "kline_1m", fetch_klines, symbol, "1m",
+                        limit=_mfe_mae_fetch_limit(trade, "contract_1m", interval_minutes=1),
+                    ) or []
+                    if k1m:
+                        cur_price = _safe_float(k1m[-1].get("close"), entry_price)
+                except Exception as exc:
+                    log.warning("[TRACKER] Contract kline fetch error for %s: %s", symbol, exc)
+                try:
+                    mark1m = _timed_tracker_call(
+                        tracker_timings, "mark_kline_1m", fetch_mark_price_klines, symbol, "1m",
+                        limit=_mfe_mae_fetch_limit(trade, "mark_price_1m", interval_minutes=1),
+                    ) or []
+                except Exception as exc:
+                    log.warning("[TRACKER] MARK_PRICE 1m kline fetch error for %s: %s", symbol, exc)
+                try:
+                    mark5m = _timed_tracker_call(
+                        tracker_timings, "mark_kline_5m", fetch_mark_price_klines, symbol, "5m",
+                        limit=_mfe_mae_fetch_limit(trade, "mark_price_5m", interval_minutes=5),
+                    ) or []
+                except Exception as exc:
+                    log.warning("[TRACKER] MARK_PRICE 5m kline fetch error for %s: %s", symbol, exc)
+                _update_mfe_mae(trade, k1m, mark_price_candles=mark1m, mark_price_5m_candles=mark5m)
+                if research.RESEARCH_ENABLED:
+                    research.persist_mark_price_bars(
+                        symbol, "1m", mark1m, scan_id=str(trade.get("scan_id") or trade.get("event_id") or "tracker"),
+                    )
+                    research.persist_mark_price_bars(
+                        symbol, "5m", mark5m, scan_id=str(trade.get("scan_id") or trade.get("event_id") or "tracker"),
+                    )
+                current_pnl = _calc_trade_pnl_pct(entry_price, cur_price, direction)
+                trade["current_pnl_pct"] = current_pnl
+            else:
+                # Preserve the last full tracker price/PnL snapshot during the
+                # fast pre-scan. final_tracker refreshes candles and analytics.
+                cur_price = _safe_float(trade.get("last_contract_price"), entry_price)
+                current_pnl = _safe_float(trade.get("current_pnl_pct"), _calc_trade_pnl_pct(entry_price, cur_price, direction))
             trade["current_position_qty"] = pos_amt
             trade["last_observation_ts"] = now_ms
 
@@ -4335,7 +4458,7 @@ def update_active_trades(*, position_snapshot: list[dict] | None = None) -> None
             # Retry a failed TP1 -> BE transition while the position remains open.
             previous_be_rollback = trade.get("be_failure_rollback") if isinstance(trade.get("be_failure_rollback"), dict) else {}
             previous_be_close_verified = str(previous_be_rollback.get("status", "")).lower() in {"closed_verified", "already_closed"}
-            if "tp1" in set(trade.get("hit_legs", [])) and not trade.get("be_activated") and rem_qty > 0 and not previous_be_close_verified:
+            if "tp1" in {str(leg).casefold() for leg in trade.get("hit_legs", [])} and not trade.get("be_activated") and rem_qty > 0 and not previous_be_close_verified:
                 old_sl = trade.get("sl_order", {}) if isinstance(trade.get("sl_order"), dict) else {}
                 old_sl_id = old_sl.get("order_id")
                 old_sl_price = _safe_float(old_sl.get("stop_price"), 0.0) or None
@@ -4378,6 +4501,7 @@ def update_active_trades(*, position_snapshot: list[dict] | None = None) -> None
 
             # Проверка исполнения Тейк-Профитов
             tp_fill_event = None
+            tp_state_changed = False
             for tp_index, tp in enumerate(tp_orders_for_evidence):
                 tp_fill_event = None
                 leg = str(tp.get("leg", ""))
@@ -4393,18 +4517,19 @@ def update_active_trades(*, position_snapshot: list[dict] | None = None) -> None
                             raise query_error
                     else:
                         tp_client_order_id = str(tp.get("client_order_id") or "").strip()
+                        evidence_kwargs = {} if enrich_fill_history else {"include_fill_history": False}
                         if tp_client_order_id:
                             order_info = _timed_tracker_call(
                                 tracker_timings, "tp_order_evidence", _get_order_execution_evidence,
                                 symbol, str(order_id), entry_ts=entry_ts,
-                                client_order_id=tp_client_order_id,
+                                client_order_id=tp_client_order_id, **evidence_kwargs,
                             )
                         else:
                             # Preserve compatibility with older call sites and
                             # test doubles when no durable client identity exists.
                             order_info = _timed_tracker_call(
                                 tracker_timings, "tp_order_evidence", _get_order_execution_evidence,
-                                symbol, str(order_id), entry_ts=entry_ts,
+                                symbol, str(order_id), entry_ts=entry_ts, **evidence_kwargs,
                             )
                 except Exception as exc:
                     telemetry.record_exchange_error(
@@ -4552,6 +4677,8 @@ def update_active_trades(*, position_snapshot: list[dict] | None = None) -> None
                     previous_qty = max(0.0, _safe_float(filled_by_leg.get(leg, 0.0)))
 
                 delta_qty = max(0.0, executed_qty - previous_qty)
+                if delta_qty > max(1e-12, init_qty * 1e-8):
+                    tp_state_changed = True
                 qty_tolerance = max(1e-12, abs(expected_tp_qty) * 1e-6, abs(previous_qty) * 1e-9)
                 terminal_partial_fill = (
                     reconciliation_state == "PARTIAL_FILL_TERMINAL"
@@ -4691,7 +4818,9 @@ def update_active_trades(*, position_snapshot: list[dict] | None = None) -> None
                     rem_qty = abs(_safe_float(tp_pos.get("positionAmt")))
                     trade["current_position_qty"] = rem_qty
                 elif tp_pos.get("status") == "not_found":
-                    rem_qty = 0.0
+                    # Preserve the last known positive residual until the final
+                    # close reconciliation captures it for exit-history lookup.
+                    # `current_position_qty` is only the latest exchange observation.
                     trade["current_position_qty"] = 0.0
                 else:
                     # Keep the last authoritative snapshot if the immediate TP reconciliation failed.
@@ -4852,7 +4981,7 @@ def update_active_trades(*, position_snapshot: list[dict] | None = None) -> None
                     )
 
                     # ПЕРЕНОС В БЕЗУБЫТОК ПОСЛЕ TP1 (audit fix B4: cancel-first swap)
-                    if leg == "tp1" and not trade.get("be_activated") and rem_qty > 0:
+                    if leg.casefold() == "tp1" and not trade.get("be_activated") and rem_qty > 0:
                         old_sl = trade.get("sl_order", {}) if isinstance(trade.get("sl_order"), dict) else {}
                         old_sl_id = old_sl.get("order_id")
                         old_sl_price = _safe_float(old_sl.get("stop_price"), 0.0) or None
@@ -4962,7 +5091,7 @@ def update_active_trades(*, position_snapshot: list[dict] | None = None) -> None
                 # Enrich the already-accounted TP delta with per-fill timestamps only
                 # after any TP1 -> BE safety action has completed. This best-effort read
                 # must never delay or affect protective-order placement.
-                if isinstance(tp_fill_event, dict):
+                if isinstance(tp_fill_event, dict) and enrich_fill_history:
                     try:
                         _enrich_tp_fill_event_from_exchange_history(
                             symbol, tp_fill_event,
@@ -4996,6 +5125,10 @@ def update_active_trades(*, position_snapshot: list[dict] | None = None) -> None
                         tp_fill_event["fill_timestamp_status"] = "ENRICHMENT_ERROR"
                         tp_fill_event["fill_timestamp_error_type"] = type(fill_timestamp_exc).__name__
                         log.warning("[TRACKER_TP_FILL_TIMESTAMP] %s %s %s enrichment failed: %s", symbol, direction, leg, fill_timestamp_exc)
+                elif isinstance(tp_fill_event, dict):
+                    tp_fill_event["fill_timestamp_status"] = "DEFERRED_TO_FINAL_TRACKER"
+                    tp_fill_event["fill_time_source"] = "ORDER_UPDATE_TIME_FALLBACK"
+                    tp_fill_event["fill_time_ms"] = tp_fill_event.get("order_update_time_ms") or tp_fill_event.get("order_time_ms")
 
             trade["hit_legs"] = sorted(hit_legs)
             trade["tp_filled_qty"] = filled_by_leg
@@ -5015,9 +5148,17 @@ def update_active_trades(*, position_snapshot: list[dict] | None = None) -> None
             # the final exchange lookup says the position has disappeared. It is
             # required to reconstruct the PnL of the residual close.
             residual_qty_before_position_disappeared = max(0.0, rem_qty)
-            final_pos = _timed_tracker_call(
-                tracker_timings, "final_position_recheck", get_position_directional, symbol, direction,
-            )
+            qty_tolerance_final = max(1e-12, init_qty * 1e-8)
+            if (
+                not capture_metrics and pos_status == "found" and not tp_state_changed
+                and abs(pos_amt - rem_qty) <= qty_tolerance_final
+            ):
+                final_pos = pos
+                log.debug("[TRACKER_PRE_SCAN] %s %s | bulk position snapshot accepted; no TP delta or qty discrepancy", symbol, direction)
+            else:
+                final_pos = _timed_tracker_call(
+                    tracker_timings, "final_position_recheck", get_position_directional, symbol, direction,
+                )
             final_pos_status = str(final_pos.get("status", "")).lower()
             if final_pos_status == "found":
                 rem_qty = abs(_safe_float(final_pos.get("positionAmt")))
@@ -5294,6 +5435,50 @@ def update_active_trades(*, position_snapshot: list[dict] | None = None) -> None
                 and fill_evidence_status in {"VERIFIED", "VERIFIED_ORDER_EXECUTION"}
                 and verified_full_trade_pnl_pct is not None
             )
+            # Fill accounting can reveal the final exit leg when a transient
+            # order-status lookup missed it. Prefer explicit exchange order roles
+            # over the earlier observation-based classification.
+            accounting_exit_rows = [
+                row for row in (fill_accounting.get("fills") or [])
+                if isinstance(row, dict) and str(row.get("role") or "").upper() != "ENTRY"
+            ] + [
+                row for row in (fill_accounting.get("order_execution_evidence") or [])
+                if isinstance(row, dict) and str(row.get("role") or "").upper() != "ENTRY"
+            ]
+            accounting_exit_roles = {str(row.get("role") or "").upper() for row in accounting_exit_rows}
+            accounting_exit_client_ids = {
+                str(row.get("client_order_id") or "").strip().upper()
+                for row in accounting_exit_rows if row.get("client_order_id")
+            }
+            has_be_exit = bool(
+                "BE_SL" in accounting_exit_roles
+                or any(cid.startswith("EVT_BE_") for cid in accounting_exit_client_ids)
+                or (trade.get("be_order_id") and any(
+                    str(row.get("order_id") or "") == str(trade.get("be_order_id"))
+                    for row in accounting_exit_rows
+                ))
+            )
+            has_sl_exit = "SL" in accounting_exit_roles
+            has_tp_exit = any(role.startswith("TP") for role in accounting_exit_roles) or any(
+                "_TP" in cid for cid in accounting_exit_client_ids
+            )
+            if has_be_exit:
+                exit_reason = "BREAK_EVEN"
+            elif has_sl_exit:
+                exit_reason = "STOP_LOSS"
+            elif complete_fill_based_close and has_tp_exit and not (has_be_exit or has_sl_exit):
+                exit_reason = "TAKE_PROFIT_FULL"
+            elif (
+                trade.get("protection_cleanup_pending")
+                and persisted_exit_reason == "MANUAL_CLOSE_RECONCILED"
+                and not (has_be_exit or has_sl_exit or has_tp_exit)
+            ):
+                # Preserve the already-reconciled manual close while cleanup is
+                # retried; a later missing history response must not relabel it.
+                exit_reason = "MANUAL_CLOSE_RECONCILED"
+            trade["exit_reason"] = exit_reason
+            trade["close_execution_evidence"] = _close_execution_evidence(trade, fill_accounting)
+            close_execution_evidence = trade["close_execution_evidence"]
             if complete_fill_based_close:
                 residual_exit_verified = True
                 realized_qty = init_qty
@@ -5707,6 +5892,8 @@ def update_active_trades(*, position_snapshot: list[dict] | None = None) -> None
             close_record = {
                 "record_type": "TRADE_CLOSE",
                 "event_id": event_id,
+                "attempt_id": trade.get("attempt_id") or ((trade.get("setup") or {}).get("attempt_id") if isinstance(trade.get("setup"), dict) else None),
+                "position_id": trade.get("position_id") or event_id,
                 "symbol": symbol,
                 "direction": direction,
                 "event_type": trade.get("event_type"),

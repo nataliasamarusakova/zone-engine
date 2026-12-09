@@ -8,6 +8,8 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from event_engine.tp_config import TP1_PCT, TP2_PCT, TP1_FRACTION, TP2_FRACTION
+
 # =============================================================================
 # Ajay R5.41 — parameters copied from the supplied Pine source
 # =============================================================================
@@ -24,13 +26,12 @@ INT_RES = 8
 SWING_LEN = 10
 ZONE_HISTORY = 20
 BOX_WIDTH = 2.5
-STRATEGY_VERSION = "zone-midpoint-v4-5m-visit-no-zone-age-limit-stop10-tp3-tp6-tp9-be-on-tp1"
-TP1_PCT = 3.0
-TP2_PCT = 6.0
-TP3_PCT = 9.0
-TP1_FRACTION = 0.50
-TP2_FRACTION = 0.25
-TP3_FRACTION = 0.25
+
+STRATEGY_VERSION = (
+    "zone-midpoint-v5-5m-visit-no-zone-age-limit-stop10-"
+    f"tp1-{TP1_PCT:g}-{TP1_FRACTION * 100:g}pct-"
+    f"tp2-{TP2_PCT:g}-{TP2_FRACTION * 100:g}pct-2tp-be-on-tp1"
+)
 
 MIN_BARS = 70
 # Production entry filters selected from the last completed audit. Keep them
@@ -168,12 +169,13 @@ def _make_zone_id(symbol: str, kind: str, zone: dict[str, Any]) -> str:
 
     Do not use the rolling DataFrame integer index as the identity.  The same
     historical candle can have a different integer position when the API
-    window changes.  The zone origin timestamp plus geometry is stable.
+    window changes. Identity is symbol + kind + origin timestamp only; rolling
+    ATR-derived bounds are mutable geometry and must not reset a zone visit.
     """
     origin_ts_ms = int(zone.get("origin_ts_ms", -1) or -1)
-    top = _safe_num(zone.get("top"), float("nan"))
-    btm = _safe_num(zone.get("btm"), float("nan"))
-    raw = f"ZONE:{symbol.upper()}:{kind.upper()}:{origin_ts_ms}:{top:.12f}:{btm:.12f}"
+    # Zone bounds can drift when rolling ATR/indicator windows advance. They
+    # describe the current geometry, not the identity of the originating zone.
+    raw = f"ZONE:{symbol.upper()}:{kind.upper()}:{origin_ts_ms}"
     return "ZID_" + hashlib.sha256(raw.encode("utf-8")).hexdigest().upper()[:24]
 
 
@@ -224,7 +226,19 @@ def _normalize_1h(df: pd.DataFrame) -> pd.DataFrame:
 
     for col in ["open", "high", "low", "close", "volume"]:
         out[col] = pd.to_numeric(out[col], errors="coerce")
-    out = out.dropna(subset=["timestamp", "open", "high", "low", "close", "volume"])
+    if "close_time" in out.columns:
+        raw_close = out["close_time"]
+        if pd.api.types.is_datetime64_any_dtype(raw_close):
+            out["close_time"] = pd.to_datetime(raw_close, utc=True, errors="coerce")
+        else:
+            numeric_close = pd.to_numeric(raw_close, errors="coerce")
+            finite_close = numeric_close.dropna().abs()
+            magnitude_close = float(finite_close.median()) if not finite_close.empty else 0.0
+            close_unit = "ns" if magnitude_close >= 1e17 else "us" if magnitude_close >= 1e14 else "ms" if magnitude_close >= 1e11 else "s" if magnitude_close >= 1e8 else None
+            out["close_time"] = pd.to_datetime(numeric_close, unit=close_unit, utc=True, errors="coerce") if close_unit else pd.to_datetime(raw_close, utc=True, errors="coerce")
+    else:
+        out["close_time"] = out["timestamp"] + pd.Timedelta(hours=1) - pd.Timedelta(milliseconds=1)
+    out = out.dropna(subset=["timestamp", "close_time", "open", "high", "low", "close", "volume"])
     out = out.sort_values("timestamp").drop_duplicates("timestamp").reset_index(drop=True)
 
     # A 1H candle sequence compressed into milliseconds is always a malformed
@@ -287,9 +301,13 @@ def _aggregate_complete_3h_bars(df_1h: pd.DataFrame, decision_boundary: Any) -> 
     if pd.isna(boundary):
         return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"])
     x = _normalize_1h(df_1h)
-    # Source timestamps are candle-open times. A 1h candle is usable only after
-    # its close, and future 1h candles must not leak into the 3h structure.
-    x = x.loc[x["timestamp"] + pd.Timedelta(hours=1) <= boundary].copy()
+    # Exchange close_time is authoritative when available (Binance commonly
+    # reports :59.999). Fall back to the exact one-hour close for older inputs.
+    if "close_time" in x.columns:
+        close_time = pd.to_datetime(x["close_time"], utc=True, errors="coerce")
+    else:
+        close_time = x["timestamp"] + pd.Timedelta(hours=1) - pd.Timedelta(milliseconds=1)
+    x = x.loc[close_time <= boundary].copy()
     if x.empty:
         return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"])
     x["bucket"] = x["timestamp"].dt.floor("3h")
@@ -637,13 +655,17 @@ def _zone_context(zone: dict[str, Any], current_idx: int, df: pd.DataFrame) -> d
     move_idx = min(start + 6, current_idx)
     base = _safe_num(df.loc[start, "close"])
     end_close = _safe_num(df.loc[move_idx, "close"])
-    atr = max(_safe_num(df.loc[start, "atr50"], 0.0), 1e-12)
+    atr_raw = _safe_num(df.loc[start, "atr50"], float("nan"))
+    impulse_atr = (
+        round(abs(end_close - base) / atr_raw, 3)
+        if math.isfinite(atr_raw) and atr_raw > 0 else None
+    )
     return {
         "start_idx": start,
         "origin_ts_ms": int(zone.get("origin_ts_ms", -1) or -1),
         "zone_id": zone.get("zone_id"),
         "age_bars": max(0, current_idx - start),
-        "impulse_atr": round(abs(end_close - base) / atr, 3),
+        "impulse_atr": impulse_atr,
     }
 
 
@@ -932,34 +954,26 @@ def _targets_from_nearest_obstacle(
 ) -> dict[str, Any] | None:
     """Build fixed percentage targets from entry; obstacle is diagnostic only.
 
-    Production strategy contract:
-      LONG  -> TP1 +3%, TP2 +6%, TP3 +9%; SL is handled separately.
-      SHORT -> TP1 -3%, TP2 -6%, TP3 -9%.
+    Production strategy contract: two fixed-percentage targets; SL is handled separately.
     """
     risk = abs(entry - stop)
     if risk <= 0 or entry <= 0:
         return None
     tp1_distance = entry * TP1_PCT / 100.0
     tp2_distance = entry * TP2_PCT / 100.0
-    tp3_distance = entry * TP3_PCT / 100.0
     if direction == "LONG":
         tp1 = entry + tp1_distance
         tp2 = entry + tp2_distance
-        tp3 = entry + tp3_distance
     else:
         tp1 = entry - tp1_distance
         tp2 = entry - tp2_distance
-        tp3 = entry - tp3_distance
     tp1_rr = tp1_distance / risk
     tp2_rr = tp2_distance / risk
-    tp3_rr = tp3_distance / risk
     return {
         "tp1": tp1,
         "tp2": tp2,
-        "tp3": tp3,
         "tp1_rr": tp1_rr,
         "tp2_rr": tp2_rr,
-        "tp3_rr": tp3_rr,
         "target_source": "fixed_entry_percentage",
         "obstacle_price": float(obstacle["price"]) if obstacle and obstacle.get("price") is not None else None,
         "obstacle_source": obstacle.get("source") if obstacle else None,
@@ -1116,10 +1130,8 @@ def generate_zone_signals(
             continue
         tp1 = float(targets["tp1"])
         tp2 = float(targets["tp2"])
-        tp3 = float(targets["tp3"])
         tp1_rr = float(targets["tp1_rr"])
         tp2_rr = float(targets["tp2_rr"])
-        tp3_rr = float(targets["tp3_rr"])
         avg_vol = _safe_num(vol_sma20_values[i], 0.0)
         vol_ratio = (_safe_num(volumes[i]) / avg_vol) if avg_vol > 0 else None
         event_ts = int(timestamps[i].timestamp() * 1000)
@@ -1159,13 +1171,11 @@ def generate_zone_signals(
                 "sl": round(stop, 8),
                 "tp1": round(tp1, 8),
                 "tp2": round(tp2, 8),
-                "tp3": round(tp3, 8),
                 "risk_pct": round(risk_pct, 4),
                 "risk_abs": round(risk, 8),
                 "atr": round(float(atr), 8),
                 "tp1_rr": round(tp1_rr, 4),
                 "tp2_rr": round(tp2_rr, 4),
-                "tp3_rr": round(tp3_rr, 4),
                 "strategy": "Demand/Supply Zone First",
                 "strategy_version": STRATEGY_VERSION,
                 "entry_bar": entry_bar,
@@ -1189,10 +1199,8 @@ def generate_zone_signals(
                     "obstacle_price": targets["obstacle_price"],
                     "tp1_pct": TP1_PCT,
                     "tp2_pct": TP2_PCT,
-                    "tp3_pct": TP3_PCT,
                     "tp1_close_fraction": TP1_FRACTION,
                     "tp2_close_fraction": TP2_FRACTION,
-                    "tp3_close_fraction": TP3_FRACTION,
                     "be_rule": "after_tp1_filled",
                 },
                 "risk_model": {

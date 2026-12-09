@@ -5,12 +5,14 @@ import numbers
 from datetime import timezone
 from typing import Any
 
-import pandas as pd
 import numpy as np
+import pandas as pd
+
+from event_engine.tp_config import TP1_PCT, TP2_PCT, TP1_FRACTION, TP2_FRACTION
 
 
-SHADOW_SCHEMA_VERSION = 1
-SHADOW_EXPERIMENT_VERSION = "counterfactual-v3"
+SHADOW_SCHEMA_VERSION = 2
+SHADOW_EXPERIMENT_VERSION = "counterfactual-v4-2tp"
 
 VOLUME_5M_THRESHOLDS = (0.8, 1.0, 1.2, 1.5, 1.8, 2.0)
 VOLUME_1H_THRESHOLDS = (0.8, 1.0, 1.2, 1.5, 1.8, 2.0)
@@ -19,13 +21,11 @@ TRAIL_ATR_MULTIPLIERS = (0.75, 1.0, 1.5)
 DELAYED_BE_BARS = (1, 2)
 MFE_PROTECTION_ACTIVATION_PCT = 2.0
 MFE_PROTECTION_LOCK_LEVELS_PCT = (-1.0, 0.0, 0.5)
-PRODUCTION_TP1_FRACTION = 0.50
-PRODUCTION_TP2_FRACTION = 0.25
-PRODUCTION_TP3_FRACTION = 0.25
+PRODUCTION_TP1_FRACTION = TP1_FRACTION
+PRODUCTION_TP2_FRACTION = TP2_FRACTION
 PRODUCTION_STOP_PCT = 10.0
-PRODUCTION_TP1_PCT = 3.0
-PRODUCTION_TP2_PCT = 6.0
-PRODUCTION_TP3_PCT = 9.0
+PRODUCTION_TP1_PCT = TP1_PCT
+PRODUCTION_TP2_PCT = TP2_PCT
 STRUCTURAL_SL_ATR_MULT = 0.5
 STRUCTURAL_SL_MIN_PCT = 1.0
 STRUCTURAL_SL_MAX_PCT = 6.0
@@ -475,7 +475,6 @@ def build_entry_snapshot(
     production_sl = _finite(signal.get("sl"))
     production_tp1 = _finite(signal.get("tp1"))
     production_tp2 = _finite(signal.get("tp2"))
-    production_tp3 = _finite(signal.get("tp3"))
     if production_sl is None:
         production_risk_abs = entry * PRODUCTION_STOP_PCT / 100.0
         production_sl = entry - production_risk_abs if direction == "LONG" else entry + production_risk_abs
@@ -598,15 +597,13 @@ def build_entry_snapshot(
                 ),
             },
             "CF_PRODUCTION_MANAGEMENT": {
-                "version": 3 if production_tp3 is not None else 2,
+                "version": 4,
                 "stop": production_sl,
                 "tp1": production_tp1,
                 "tp2": production_tp2,
-                "tp3": production_tp3,
                 "tp1_fraction": PRODUCTION_TP1_FRACTION,
-                "tp2_fraction": PRODUCTION_TP2_FRACTION if production_tp3 is not None else 0.50,
-                "tp3_fraction": PRODUCTION_TP3_FRACTION if production_tp3 is not None else None,
-                "management_baseline": "current_production_SL_TP1_50_TP2_25_TP3_25_BE_after_TP1" if production_tp3 is not None else "legacy_production_SL_TP1_TP2_50_50_BE_after_TP1",
+                "tp2_fraction": PRODUCTION_TP2_FRACTION,
+                "management_baseline": "production_SL_TP1_TP2_configured_fractions_BE_after_TP1",
             },
             "CF_COST_MODEL": {
                 "version": 1,
@@ -626,10 +623,8 @@ def build_entry_snapshot(
                 "production_sl": production_sl,
                 "production_tp1": production_tp1,
                 "production_tp2": production_tp2,
-                "production_tp3": production_tp3,
                 "tp1_fraction": PRODUCTION_TP1_FRACTION,
-                "tp2_fraction": PRODUCTION_TP2_FRACTION if production_tp3 is not None else 0.50,
-                "tp3_fraction": PRODUCTION_TP3_FRACTION if production_tp3 is not None else None,
+                "tp2_fraction": PRODUCTION_TP2_FRACTION,
                 "standalone_management_only": True,
                 "production_gate_applied": False,
             },
@@ -640,10 +635,8 @@ def build_entry_snapshot(
                 "production_sl": production_sl,
                 "production_tp1": production_tp1,
                 "production_tp2": production_tp2,
-                "production_tp3": production_tp3,
                 "tp1_fraction": PRODUCTION_TP1_FRACTION,
-                "tp2_fraction": PRODUCTION_TP2_FRACTION if production_tp3 is not None else 0.50,
-                "tp3_fraction": PRODUCTION_TP3_FRACTION if production_tp3 is not None else None,
+                "tp2_fraction": PRODUCTION_TP2_FRACTION,
                 "standalone_management_only": True,
                 "production_gate_applied": False,
             },
@@ -665,8 +658,7 @@ def build_entry_snapshot(
                 "stop_semantics": "new_stop_first_active_on_next_completed_bar",
                 "same_bar_policy": "ambiguous_when_mfe_coexists_with_stop_or_tp1",
                 "tp1_fraction": PRODUCTION_TP1_FRACTION,
-                "tp2_fraction": PRODUCTION_TP2_FRACTION if production_tp3 is not None else 0.50,
-                "tp3_fraction": PRODUCTION_TP3_FRACTION if production_tp3 is not None else None,
+                "tp2_fraction": PRODUCTION_TP2_FRACTION,
                 "standalone_management_only": True,
                 "production_gate_applied": False,
             },
@@ -802,16 +794,14 @@ def _simulate_management_only(
     production_stop: float | None,
     production_tp1: float | None,
     production_tp2: float | None,
-    production_tp3: float | None = None,
     mode: str,
     parameter: float | int,
 ) -> dict[str, Any]:
     """Simulate management variants using the persisted production TP plan.
 
-    DELAYED_BE keeps every planned TP leg active. TRAIL_ATR is an alternative
-    management experiment: TP1 remains a 50% partial exit and the residual is
-    managed by the ATR trail rather than fixed TP2/TP3 exits. Historical
-    snapshots without TP3 retain the old 50/50 allocation.
+    DELAYED_BE keeps both planned TP legs active. TRAIL_ATR is an alternative
+    management experiment: TP1 remains a configured partial exit and the residual
+    is managed by the ATR trail rather than fixed TP2.
     """
     if future is None or future.empty or production_stop is None or production_tp1 is None or production_tp2 is None:
         return {"status": "INSUFFICIENT_PATH", "pnl_pct": None, "exit": None, "standalone_management_only": True}
@@ -821,13 +811,10 @@ def _simulate_management_only(
     if direction not in {"LONG", "SHORT"} or mode not in {"DELAYED_BE", "TRAIL_ATR"}:
         return {"status": "INVALID_INPUT", "pnl_pct": None, "exit": None, "standalone_management_only": True}
 
-    legacy_two_tp = production_tp3 is None
     production_rows = [
-        (float(production_tp1), 0.50, "tp1"),
-        (float(production_tp2), 0.50 if legacy_two_tp else 0.25, "tp2"),
+        (float(production_tp1), PRODUCTION_TP1_FRACTION, "tp1"),
+        (float(production_tp2), PRODUCTION_TP2_FRACTION, "tp2"),
     ]
-    if not legacy_two_tp:
-        production_rows.append((float(production_tp3), 0.25, "tp3"))
     prices = [row[0] for row in production_rows]
     fractions = [row[1] for row in production_rows]
     if abs(sum(fractions) - 1.0) > 1e-9:
@@ -894,7 +881,7 @@ def _simulate_management_only(
                         current_stop = min(current_stop, prior_extreme + atr * float(parameter))
 
         # In the ATR alternative TP1 is retained but the remaining quantity is
-        # trailing-managed. DELAYED_BE continues to honor TP2 and TP3.
+        # trailing-managed. DELAYED_BE continues to honor TP2.
         if mode == "TRAIL_ATR" and tp1_fill_idx is not None:
             target_hits = [False] * len(production_rows)
         else:
@@ -941,7 +928,7 @@ def _simulate_management_only(
             if realized_fraction >= 1.0 - 1e-9:
                 last_leg = production_rows[-1][2].upper()
                 return {
-                    "status": "ALL_TP_LEGS_REACHED" if not legacy_two_tp else "TP1_AND_TP2_REACHED",
+                    "status": "ALL_TP_LEGS_REACHED",
                     "exit": f"PRODUCTION_{last_leg}", "exit_price": production_rows[-1][0],
                     "tp1_fill_ts": tp1_fill_ts, "realized_target_legs": list(realized_legs),
                     "realized_target_fraction": realized_fraction, "residual_fraction": 0.0,
@@ -971,20 +958,15 @@ def _simulate_mfe_protection(
     production_tp2: float,
     activation_mfe_pct: float,
     locked_profit_pct: float,
-    production_tp3: float | None = None,
 ) -> dict[str, Any]:
     """Simulate an MFE stop lock with production TP allocation and no look-ahead.
 
-    TP1/TP2-only historical snapshots retain their old 50/50 model; new
-    observations with TP3 use the production 50/25/25 plan.
+    The two target legs use the configured production allocation.
     """
-    legacy_two_tp = production_tp3 is None
     target_rows = [
-        (float(production_tp1), 0.50, "tp1"),
-        (float(production_tp2), 0.50 if legacy_two_tp else 0.25, "tp2"),
+        (float(production_tp1), PRODUCTION_TP1_FRACTION, "tp1"),
+        (float(production_tp2), PRODUCTION_TP2_FRACTION, "tp2"),
     ]
-    if not legacy_two_tp:
-        target_rows.append((float(production_tp3), 0.25, "tp3"))
     prices = [x[0] for x in target_rows]
     fractions = [x[1] for x in target_rows]
     base = {
@@ -1088,7 +1070,7 @@ def _simulate_mfe_protection(
                         tp1_fill_ts = close_time
             if realized_fraction >= 1.0 - 1e-9:
                 last_leg = target_rows[-1][2].upper()
-                return finish("ALL_TP_LEGS_REACHED" if not legacy_two_tp else "TP1_AND_TP2_REACHED", f"PRODUCTION_{last_leg}", prices[-1], idx, close_time)
+                return finish("ALL_TP_LEGS_REACHED", f"PRODUCTION_{last_leg}", prices[-1], idx, close_time)
             if "tp1" in realized_legs:
                 # Existing BE rule activates only after TP1 is confirmed; it
                 # applies from the next bar in this closed-bar simulation.
@@ -1201,18 +1183,17 @@ def calculate_counterfactual_outcomes(
     production_stop = _finite((production or {}).get("stop")) if isinstance(production, dict) else None
     production_tp1 = _finite((production or {}).get("tp1")) if isinstance(production, dict) else None
     production_tp2 = _finite((production or {}).get("tp2")) if isinstance(production, dict) else None
-    production_tp3 = _finite((production or {}).get("tp3")) if isinstance(production, dict) else None
     if production_stop is not None and production_tp1 is not None and production_tp2 is not None:
         for bars_delay in DELAYED_BE_BARS:
             out["experiments"][f"CF_DELAYED_BE_CURRENT_{bars_delay}BAR"] = _simulate_management_only(
                 x, future, direction=direction, entry=entry, production_stop=production_stop,
-                production_tp1=production_tp1, production_tp2=production_tp2, production_tp3=production_tp3,
+                production_tp1=production_tp1, production_tp2=production_tp2,
                 mode="DELAYED_BE", parameter=bars_delay,
             )
         for atr_mult in TRAIL_ATR_MULTIPLIERS:
             out["experiments"][f"CF_TRAIL_CURRENT_{str(atr_mult).replace('.', '_')}ATR"] = _simulate_management_only(
                 x, future, direction=direction, entry=entry, production_stop=production_stop,
-                production_tp1=production_tp1, production_tp2=production_tp2, production_tp3=production_tp3,
+                production_tp1=production_tp1, production_tp2=production_tp2,
                 mode="TRAIL_ATR", parameter=atr_mult,
             )
         for locked_profit_pct in MFE_PROTECTION_LOCK_LEVELS_PCT:
@@ -1224,7 +1205,7 @@ def calculate_counterfactual_outcomes(
             )
             out["experiments"][f"CF_MFE_PLUS_2_LOCK_{token}"] = _simulate_mfe_protection(
                 future, direction=direction, entry=entry, production_stop=production_stop,
-                production_tp1=production_tp1, production_tp2=production_tp2, production_tp3=production_tp3,
+                production_tp1=production_tp1, production_tp2=production_tp2,
                 activation_mfe_pct=MFE_PROTECTION_ACTIVATION_PCT,
                 locked_profit_pct=locked_profit_pct,
             )

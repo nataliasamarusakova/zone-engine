@@ -29,6 +29,8 @@ ZONE_OBSERVATIONS_PATH = DATA_DIR / "zone_observations.jsonl"
 ENTRY_DECISIONS_PATH = DATA_DIR / "entry_decisions.jsonl"
 MARKET_BARS_1H_PATH = DATA_DIR / "market_bars_1h.jsonl"
 MARKET_BARS_5M_PATH = DATA_DIR / "market_bars_5m.jsonl"
+MARK_PRICE_BARS_1M_PATH = DATA_DIR / "mark_price_bars_1m.jsonl"
+MARK_PRICE_BARS_5M_PATH = DATA_DIR / "mark_price_bars_5m.jsonl"
 RESEARCH_BAR_CURSORS_PATH = DATA_DIR / "research_bar_cursors.json"
 RESEARCH_MANIFEST_PATH = DATA_DIR / "research_manifest.json"
 RESEARCH_ERRORS_PATH = DATA_DIR / "research_persistence_errors.jsonl"
@@ -731,41 +733,51 @@ def _load_existing_observation_ids() -> set[str]:
         return set(ids)
 
 
-def pending_forward_symbols(*, horizon_hours: float = 24.0) -> set[str]:
-    """Return symbols with observations whose 24h forward path is still maturing.
+def pending_forward_symbols(*, horizon_hours: float = 72.0) -> set[str]:
+    """Return symbols with unfinished forward observations, including 72h state.
 
-    While scanning the journal, also seed the observation-ID cache. The deferred
-    research flush needs that index for deduplication; reusing it avoids parsing a
-    large zone_observations.jsonl a second time in the same process.
+    The outcome-state pending map survives journal retention and is authoritative
+    for observations already moved out of zone_observations.jsonl.
     """
     global _OBSERVATION_SEEN_IDS, _OBSERVATION_SEEN_IDS_PATH
-    if not RESEARCH_ENABLED or not ZONE_OBSERVATIONS_PATH.exists():
+    if not RESEARCH_ENABLED:
         return set()
     cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=max(1.0, float(horizon_hours)))
     out: set[str] = set()
     ids: set[str] = set()
+    state = _load_json(RESEARCH_OUTCOME_STATE_PATH, {})
+    pending_state = state.get("pending_observations_v1", {}) if isinstance(state, dict) else {}
+    if isinstance(pending_state, dict):
+        for oid, meta in pending_state.items():
+            if not isinstance(meta, dict):
+                continue
+            ts = _parse_timestamp(meta.get("observation_ts"))
+            symbol = str(meta.get("symbol", "")).upper().strip()
+            if symbol and ts is not None and ts >= cutoff:
+                out.add(symbol)
     try:
-        with ZONE_OBSERVATIONS_PATH.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                text = line.strip()
-                if not text:
-                    continue
-                try:
-                    row = json.loads(text)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                oid = row.get("observation_id")
-                if oid:
-                    ids.add(str(oid))
-                try:
-                    ts = _parse_timestamp(row.get("observation_ts"))
-                except Exception:
-                    ts = None
-                symbol = str(row.get("symbol", "")).upper().strip()
-                if symbol and ts is not None and ts >= cutoff:
-                    out.add(symbol)
+        if ZONE_OBSERVATIONS_PATH.exists():
+            with ZONE_OBSERVATIONS_PATH.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    text = line.strip()
+                    if not text:
+                        continue
+                    try:
+                        row = json.loads(text)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    oid = row.get("observation_id")
+                    if oid:
+                        ids.add(str(oid))
+                    try:
+                        ts = _parse_timestamp(row.get("observation_ts"))
+                    except Exception:
+                        ts = None
+                    symbol = str(row.get("symbol", "")).upper().strip()
+                    if symbol and ts is not None and ts >= cutoff:
+                        out.add(symbol)
     except OSError as exc:
         # Preserve the partial result as before, but never cache a partial ID set.
         # A later observation write can attempt to load the complete journal again.
@@ -1214,6 +1226,60 @@ def persist_market_bars(
     except Exception as exc:
         target = MARKET_BARS_1H_PATH if tf == "1h" else MARKET_BARS_5M_PATH
         _record_error("market_bar_write", target, exc, symbol=symbol)
+        _bump_manifest("persistence_errors", 1)
+        return 0
+
+
+def persist_mark_price_bars(
+    symbol: str, timeframe: str, bars: Iterable[dict[str, Any]] | pd.DataFrame, *,
+    source: str = "bingx_mark_price_klines", scan_id: str = "tracker",
+    code_commit_sha: str | None = None,
+) -> int:
+    """Persist MARK_PRICE OHLC in isolated 1m/5m journals, never contract/spot files."""
+    if not RESEARCH_ENABLED:
+        return 0
+    tf = str(timeframe).lower()
+    if tf not in {"1m", "5m"}:
+        raise ValueError(f"unsupported MARK_PRICE timeframe: {timeframe}")
+    try:
+        iterable = bars.to_dict("records") if isinstance(bars, pd.DataFrame) else list(bars)
+        normalized: list[dict[str, Any]] = []
+        now = pd.Timestamp.now(tz="UTC")
+        delta = pd.Timedelta(minutes=1 if tf == "1m" else 5)
+        for raw in iterable:
+            if not isinstance(raw, dict) or str(raw.get("price_source", "MARK_PRICE")).upper() != "MARK_PRICE":
+                continue
+            ts = _parse_timestamp(raw.get("timestamp", raw.get("open_time")))
+            close_ts = _parse_timestamp(raw.get("close_time"))
+            try:
+                opn, high = float(raw.get("open")), float(raw.get("high"))
+                low, close = float(raw.get("low")), float(raw.get("close"))
+                volume = float(raw.get("volume", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if ts is None or not all(math.isfinite(x) for x in (opn, high, low, close, volume)):
+                continue
+            close_ts = close_ts or (ts + delta - pd.Timedelta(milliseconds=1))
+            if close_ts > now or min(opn, high, low, close) <= 0 or volume < 0 or high < max(opn, close, low) or low > min(opn, close):
+                continue
+            provider = "bingx_mark_price"
+            normalized.append({
+                "bar_id": bar_id(symbol, tf, ts.isoformat(), provider),
+                "record_type": "MARK_PRICE_BAR", "schema_version": RESEARCH_SCHEMA_VERSION,
+                "symbol": str(symbol).upper(), "timeframe": tf, "provider": provider,
+                "price_basis": "MARK_PRICE", "source": source,
+                "timestamp": ts.isoformat(), "close_time": close_ts.isoformat(),
+                "open": opn, "high": high, "low": low, "close": close, "volume": volume,
+                "scan_id": scan_id, "code_commit_sha": code_commit_sha, "recorded_at": _now_iso(),
+            })
+        path = MARK_PRICE_BARS_1M_PATH if tf == "1m" else MARK_PRICE_BARS_5M_PATH
+        written = _append_market_bars_idempotent_locked(path, normalized)
+        if written:
+            _bump_manifest(f"mark_price_bars_{tf}_written", written)
+        return written
+    except Exception as exc:
+        path = MARK_PRICE_BARS_1M_PATH if tf == "1m" else MARK_PRICE_BARS_5M_PATH
+        _record_error("mark_price_bar_write", path, exc, symbol=symbol)
         _bump_manifest("persistence_errors", 1)
         return 0
 
@@ -2216,7 +2282,12 @@ def build_observation_from_touch_event(
     bar.setdefault("timestamp", ts)
     zone_id_value = str(zone.get("zone_id") or event.get("zone_key") or "")
     if not zone_id_value:
-        zone_id_value = stable_id(symbol, direction, zone.get("origin_ts_ms"), zone.get("top"), zone.get("btm"), prefix="ZONE_")
+        zone_kind = str(zone.get("kind") or ("DEMAND" if str(direction).upper() == "LONG" else "SUPPLY")).upper()
+        origin_ts_ms = int(zone.get("origin_ts_ms") or -1)
+        zone_id_value = stable_id(
+            f"ZONE:{str(symbol).upper()}:{zone_kind}:{origin_ts_ms}",
+            prefix="ZID_",
+        )
     event_type_raw = str(event.get("reason", "UNKNOWN"))
     mapping = {
         "signal_created": "SIGNAL_CREATED",
@@ -2324,18 +2395,21 @@ def _zone_lookup(demand: list[dict[str, Any]], supply: list[dict[str, Any]]) -> 
     out: dict[str, dict[str, Any]] = {}
     for kind, zones in (("DEMAND", demand), ("SUPPLY", supply)):
         for zone in zones:
-            zid = str(zone.get("zone_id", "")).strip()
+            zone_row = dict(zone)
+            zone_row.setdefault("kind", kind)
+            zid = str(zone_row.get("zone_id", "")).strip()
             if zid:
                 key = f"{kind}:{zid}"
             else:
-                origin_ts_ms = int(zone.get("origin_ts_ms", -1) or -1)
-                top = float(zone.get("top", 0.0))
-                bottom = float(zone.get("btm", 0.0))
+                origin_ts_ms = int(zone_row.get("origin_ts_ms", -1) or -1)
                 if origin_ts_ms > 0:
-                    key = f"{kind}:ORIGIN:{origin_ts_ms}:{top:.12f}:{bottom:.12f}"
+                    key = f"{kind}:ORIGIN:{origin_ts_ms}"
                 else:
-                    key = f"{kind}:{int(zone.get('start', -1))}:{top:.12f}:{bottom:.12f}"
-            out[key] = zone
+                    # No stable origin timestamp is available. Avoid making
+                    # floating geometry part of identity; this fallback is
+                    # explicitly local to the current source window.
+                    key = f"{kind}:START:{int(zone_row.get('start', -1))}"
+            out[key] = zone_row
     return out
 
 
@@ -2392,8 +2466,6 @@ def _observation_from_signal(
         "signal_score": signal.get("score"),
         "tp1_rr": signal.get("tp1_rr"),
         "tp2_rr": signal.get("tp2_rr"),
-        "tp3_rr": signal.get("tp3_rr"),
-        "tp3": signal.get("tp3"),
         "signal_drift_pct": signal.get("signal_drift_pct"),
         "market_spread_pct": (signal.get("market_snapshot") or {}).get("market_spread_pct"),
         "venue_price_deviation_pct": (signal.get("market_snapshot") or {}).get("venue_price_deviation_pct"),

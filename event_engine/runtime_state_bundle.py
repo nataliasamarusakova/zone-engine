@@ -69,6 +69,8 @@ REQUIRED_FILES = (
     "data/exchange_errors.jsonl",
     "data/market_bars_1h.jsonl",
     "data/market_bars_5m.jsonl",
+    "data/mark_price_bars_1m.jsonl",
+    "data/mark_price_bars_5m.jsonl",
     "data/market_context.jsonl",
     "data/research_bar_cursors.json",
     "data/research_manifest.json",

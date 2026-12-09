@@ -222,10 +222,8 @@ def format_signal(
     target = event.get("target", {}) if isinstance(event.get("target"), dict) else {}
     tp1_pct_text = _fmt_num(target.get("tp1_pct"), 1) if target.get("tp1_pct") is not None else "—"
     tp2_pct_text = _fmt_num(target.get("tp2_pct"), 1) if target.get("tp2_pct") is not None else "—"
-    tp3_pct_text = _fmt_num(target.get("tp3_pct"), 1) if target.get("tp3_pct") is not None else "—"
     tp1_fraction = target.get("tp1_close_fraction", 0.5)
-    tp2_fraction = target.get("tp2_close_fraction", 0.25)
-    tp3_fraction = target.get("tp3_close_fraction", 0.25)
+    tp2_fraction = target.get("tp2_close_fraction", 0.50)
     try:
         tp1_fraction_text = _fmt_num(float(tp1_fraction) * 100.0, 1)
     except (TypeError, ValueError):
@@ -233,11 +231,7 @@ def format_signal(
     try:
         tp2_fraction_text = _fmt_num(float(tp2_fraction) * 100.0, 1)
     except (TypeError, ValueError):
-        tp2_fraction_text = "25"
-    try:
-        tp3_fraction_text = _fmt_num(float(tp3_fraction) * 100.0, 1)
-    except (TypeError, ValueError):
-        tp3_fraction_text = "25"
+        tp2_fraction_text = "50"
     score_value = score if score is not None else event.get("score")
     try:
         score_text = f"{float(score_value):.1f}" if score_value not in (None, "") else "—"
@@ -262,10 +256,6 @@ def format_signal(
         f"{_fmt_price(event.get('tp2'))} ({tp2_pct_text}% / "
         f"{_fmt_num(event.get('tp2_rr'), 2)}R / {tp2_fraction_text}%)"
     )
-    tp3_value = (
-        f"{_fmt_price(event.get('tp3'))} ({tp3_pct_text}% / "
-        f"{_fmt_num(event.get('tp3_rr'), 2)}R / {tp3_fraction_text}%)"
-    ) if event.get("tp3") is not None else None
     volume_value = _fmt_num(volume_ratio, 3) if volume_ratio not in (None, "") else "—"
 
     lines = [
@@ -277,7 +267,6 @@ def format_signal(
         f"SL: {_code_escaped(_fmt_price(event.get('sl')))}",
         f"TP1: {_code_escaped(tp1_value)}",
         f"TP2: {_code_escaped(tp2_value)}",
-        *([f"TP3: {_code_escaped(tp3_value)}"] if tp3_value is not None else []),
         f"Risk: {_code_escaped(_fmt_num(event.get('risk_pct'), 1) + '%')}",
         "",
         "CONFIRMATION",

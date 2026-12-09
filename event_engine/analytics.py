@@ -133,6 +133,7 @@ def save_scan(scan_rows: list[dict[str, Any]], signals: list[dict[str, Any]], *,
         record = {"scan_id": scan_id, "ts": now, **row}
         rows.append(record)
         _append_jsonl(SCAN_JSONL, record)
+    if scan_rows:
         _rotate_scan_history()
     for signal in signals:
         _append_jsonl(SIGNALS_JSONL, {"scan_id": scan_id, "ts": now, **signal})

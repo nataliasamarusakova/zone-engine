@@ -468,7 +468,7 @@ def _size_guard_plan(path: Path, *, now: datetime, pending_ids: set[str], pendin
     """
     name = path.name
     replayable_observation_ids = replayable_observation_ids or set()
-    if name == "market_bars_5m.jsonl":
+    if name in {"market_bars_5m.jsonl", "mark_price_bars_1m.jsonl", "mark_price_bars_5m.jsonl"}:
         hours = [36, 24, 12, 6, 3, 1]
 
         def keep_5m(row: dict[str, Any], h: int) -> bool:
@@ -902,6 +902,8 @@ def apply_size_guard(*, now: datetime | None = None, archive_root: Path | None =
     candidates = [
         DATA_DIR / "market_bars_5m.jsonl",
         DATA_DIR / "market_bars_1h.jsonl",
+        DATA_DIR / "mark_price_bars_1m.jsonl",
+        DATA_DIR / "mark_price_bars_5m.jsonl",
         DATA_DIR / "zone_observations.jsonl",
         DATA_DIR / "research_outcomes.jsonl",
         DATA_DIR / "counterfactual_experiments.jsonl",
@@ -1480,6 +1482,13 @@ def _compact_data_locked(*, apply: bool, archive_root: Path, now: datetime) -> d
     results["files"]["market_bars_1h.jsonl"] = _compact_jsonl(
         DATA_DIR / "market_bars_1h.jsonl", keep_1h, archive_root=archive_root
     )
+    for mark_name in ("mark_price_bars_1m.jsonl", "mark_price_bars_5m.jsonl"):
+        results["files"][mark_name] = _compact_jsonl(
+            DATA_DIR / mark_name, lambda row: (
+                _parse_ts(row.get("timestamp")) is None
+                or _parse_ts(row.get("timestamp")) >= now - timedelta(hours=36)
+            ), archive_root=archive_root,
+        )
     results["files"]["zone_observations.jsonl"] = _compact_jsonl(
         DATA_DIR / "zone_observations.jsonl", keep_observation, archive_root=archive_root
     )
@@ -1517,6 +1526,8 @@ def _compact_data_locked(*, apply: bool, archive_root: Path, now: datetime) -> d
 _SIZE_GUARD_RESTORE_ALLOWLIST = {
     "market_bars_5m.jsonl",
     "market_bars_1h.jsonl",
+    "mark_price_bars_1m.jsonl",
+    "mark_price_bars_5m.jsonl",
     "zone_observations.jsonl",
     "research_outcomes.jsonl",
     "counterfactual_experiments.jsonl",

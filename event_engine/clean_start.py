@@ -97,6 +97,7 @@ def initialize_empty_runtime(data_dir: Path) -> None:
         "latest_scan.json": {},
         "zone_visit_state.json": {"version": 1, "trigger_mode": os.environ.get("ZONE_TRIGGER_MODE", "zone"), "symbols": {}},
         "research_bar_cursors.json": {},
+        "research_income_cursor.json": {"schema_version": 1, "next_start_ms": 0, "updated_at_ms": 0},
         "research_manifest.json": {"schema_version": 3, "research_enabled": True},
         "research_outcome_state.json": {"schema_version": 1, "processed_observation_ids": [], "pending_observations_v1": {}},
         "data_retention_manifest.json": {"schema_version": 1, "mode": "clean_start", "files": {}},

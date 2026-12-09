@@ -13,8 +13,8 @@ import time
 import threading
 import uuid
 from contextlib import contextmanager
-from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
+from pathlib import Path
 from decimal import (
     Decimal,
     ROUND_CEILING,
@@ -29,6 +29,7 @@ from requests.adapters import HTTPAdapter
 
 from event_engine import telemetry
 from event_engine.request_metrics import timed_request
+from event_engine.tp_config import NEW_ENTRY_TP_CLOSE_FRACTIONS
 from urllib3.util.retry import Retry
 
 log = logging.getLogger("event_engine.bingx")
@@ -38,7 +39,6 @@ MARGIN_USDT = float(os.environ.get("BINGX_MARGIN_USDT", "1"))
 LEVERAGE = int(os.environ.get("BINGX_LEVERAGE", "10"))
 MAX_LEVERAGE = int(os.environ.get("BINGX_MAX_LEVERAGE", "10"))
 # Keep the pre-market position-size gate aligned with the active production TP plan.
-NEW_ENTRY_TP_CLOSE_FRACTIONS = (0.50, 0.25, 0.25)
 MAX_ENTRY_SIGNAL_DISPLACEMENT_PCT = max(0.0, float(os.environ.get("MAX_ENTRY_SIGNAL_DISPLACEMENT_PCT", "1.00")))
 
 SYMBOL_MAP = {}
@@ -49,6 +49,8 @@ except Exception:
 
 CONTRACTS_PATH = "/openApi/swap/v2/quote/contracts"
 KLINE_PATH = "/openApi/swap/v3/quote/klines"
+MARK_PRICE_KLINE_PATH = "/openApi/swap/v1/market/markPriceKlines"
+SERVER_TIME_PATH = "/openApi/swap/v2/server/time"
 ORDER_PATH = "/openApi/swap/v2/trade/order"
 POSITION_PATH = os.environ.get("BINGX_POSITIONS_PATH", "/openApi/swap/v2/user/positions")
 LEVERAGE_PATH = "/openApi/swap/v2/trade/leverage"
@@ -67,6 +69,13 @@ COMMISSION_RATE_PATH = "/openApi/swap/v2/user/commissionRate"
 INCOME_PATH = "/openApi/swap/v2/user/income"
 FORCE_ORDERS_PATH = "/openApi/swap/v2/trade/forceOrders"
 ALL_FILL_ORDERS_PATH = "/openApi/swap/v2/trade/allFillOrders"
+FILL_HISTORY_PATH = "/openApi/swap/v2/trade/fillHistory"
+FILL_HISTORY_MAX_WINDOW_MS = 7 * 24 * 60 * 60 * 1000 - 1
+FILL_HISTORY_DEFAULT_MAX_PAGES = 20
+INCOME_CURSOR_PATH = Path(__file__).resolve().parents[1] / "data" / "research_income_cursor.json"
+INCOME_BACKFILL_CHUNK_MS = 15 * 60 * 1000
+INCOME_BACKFILL_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000
+_INCOME_CURSOR_LOCK = threading.Lock()
 ALL_FILL_ORDERS_109500_RETRY_DELAY_SEC = 1.0
 ALL_ORDERS_MAX_LIMIT = 1000
 ALL_ORDERS_MAX_WINDOW_MS = 7 * 24 * 60 * 60 * 1000 - 1
@@ -360,28 +369,57 @@ def _apply_request_timestamp(params: dict[str, Any]) -> str:
     return signature
 
 
-def _update_server_time_offset(response: Any) -> bool:
-    """Synchronize the signing timestamp from the HTTP Date header.
+def _is_timestamp_rejection(message: Any) -> bool:
+    """Return true only for an explicit clock/timestamp/recvWindow rejection."""
+    text = str(message or "").casefold()
+    return bool(re.search(
+        r"timestamp|recv\s*window|time\s*(?:deviation|difference|ahead|behind|expired|mismatch)|"
+        r"request\s*time|expired\s*request|outside.{0,24}window",
+        text,
+    ))
 
-    BingX can reject signed requests when local clock drift exceeds the allowed
-    window. The request wrapper retries once after refreshing this offset.
+
+def _update_server_time_offset(response: Any = None) -> bool:
+    """Synchronize against BingX's millisecond server-time endpoint.
+
+    HTTP Date has only whole-second precision and is unsuitable for a tight
+    execution recvWindow. Estimate the offset against the request midpoint to
+    reduce the transport-latency bias. ``response`` is retained for call-site
+    compatibility but deliberately is not used as a clock source.
     """
     global SERVER_TIME_OFFSET_MS
+    last_error: Any = None
     try:
-        date_header = response.headers.get("Date") if response is not None else None
-        if not date_header:
-            return False
-        dt = parsedate_to_datetime(date_header)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        server_ms = int(dt.timestamp() * 1000)
-        local_ms = int(time.time() * 1000)
-        SERVER_TIME_OFFSET_MS = server_ms - local_ms
-        log.warning("[BINGX] Server time offset synchronized: %d ms", SERVER_TIME_OFFSET_MS)
-        return True
-    except Exception as exc:
-        log.warning("[BINGX] Failed to synchronize server time: %s", exc)
-        return False
+        timeout = max(1.0, min(5.0, float(os.environ.get("BINGX_SERVER_TIME_TIMEOUT_SEC", "2"))))
+    except (TypeError, ValueError):
+        timeout = 2.0
+    session = _get_fast_session()
+    for base_url in _base_urls():
+        started_ns = time.time_ns()
+        try:
+            server_response = timed_request(
+                "bingx", SERVER_TIME_PATH, "GET", session.request,
+                method="GET", url=base_url + SERVER_TIME_PATH,
+                headers={"X-SOURCE-KEY": "BX-AI-SKILL"}, timeout=timeout,
+            )
+            finished_ns = time.time_ns()
+            payload = server_response.json()
+            if not isinstance(payload, dict) or int(payload.get("code", -1)) != 0:
+                raise RuntimeError(f"server-time endpoint rejected request: {payload!r}")
+            data = payload.get("data") if isinstance(payload, dict) else None
+            raw_server_ms = data.get("serverTime") if isinstance(data, dict) else None
+            server_ms = int(raw_server_ms)
+            if server_ms <= 0:
+                raise ValueError(f"invalid serverTime={raw_server_ms!r}")
+            midpoint_ms = (started_ns + finished_ns) / 2_000_000
+            SERVER_TIME_OFFSET_MS = int(round(server_ms - midpoint_ms))
+            log.warning("[BINGX] Millisecond server-time offset synchronized: %d ms", SERVER_TIME_OFFSET_MS)
+            return True
+        except Exception as exc:
+            last_error = exc
+            continue
+    log.warning("[BINGX] Failed to synchronize millisecond server time: %s", last_error)
+    return False
 
 def _base_urls() -> list[str]:
     primary = BASE_URL
@@ -500,8 +538,8 @@ def _request(
 
                 # Keep one timestamp retry for signed requests after syncing from
                 # the server's Date header.
-                if signed and code == 109400 and attempt == 0:
-                    if _update_server_time_offset(response):
+                if signed and code == 109400 and attempt == 0 and _is_timestamp_rejection(payload.get("msg")):
+                    if _update_server_time_offset():
                         continue
 
                 return payload
@@ -709,6 +747,69 @@ def fetch_klines(
     return deduped
 
 
+def fetch_mark_price_klines(
+    symbol: str,
+    interval: str,
+    limit: int = 500,
+    *,
+    start_time: int | None = None,
+    end_time: int | None = None,
+    timeout_sec: float | None = None,
+    retryable: bool = True,
+) -> list[dict]:
+    """Fetch BingX MARK_PRICE candles as a separate, explicitly labelled stream.
+
+    This endpoint has a different price basis from contract OHLCV. Its results
+    must never be merged into or used as a fallback for ``fetch_klines``.
+    """
+    bx = to_bx_symbol(symbol)
+    if not bx:
+        raise ValueError(f"[BINGX] No contract found for {symbol}")
+    if interval not in {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w", "1M"}:
+        raise ValueError(f"[BINGX] Unsupported MARK_PRICE kline interval: {interval}")
+    params: dict[str, Any] = {"symbol": bx, "interval": interval, "limit": max(1, min(1440, int(limit)))}
+    if start_time is not None:
+        params["startTime"] = int(start_time)
+    if end_time is not None:
+        params["endTime"] = int(end_time)
+    resp = _request(
+        "GET", MARK_PRICE_KLINE_PATH, params, signed=False,
+        timeout_sec=timeout_sec, retryable=retryable,
+    )
+    code = resp.get("code")
+    if code not in (0, "0"):
+        raise RuntimeError(f"[BINGX] MARK_PRICE klines error {bx}/{interval}: code={code} msg={resp.get('msg')}")
+    duration_ms = {"1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000, "2h": 7_200_000, "4h": 14_400_000, "6h": 21_600_000, "8h": 28_800_000, "12h": 43_200_000, "1d": 86_400_000, "3d": 259_200_000, "1w": 604_800_000}.get(interval)
+    now_ms = int(time.time() * 1000) + SERVER_TIME_OFFSET_MS
+    out: list[dict] = []
+    for row in resp.get("data") or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            open_time = int(row.get("openTime", row.get("time")))
+            close_time_raw = row.get("closeTime", row.get("close_time"))
+            close_time = int(close_time_raw) if close_time_raw is not None else open_time + int(duration_ms or 0) - 1
+            opn, high = float(row["open"]), float(row["high"])
+            low, close = float(row["low"]), float(row["close"])
+            volume = float(row.get("volume", 0.0) or 0.0)
+        except (TypeError, ValueError, KeyError):
+            continue
+        if close_time > now_ms or min(opn, high, low, close) <= 0 or volume < 0:
+            continue
+        if high < max(opn, close, low) or low > min(opn, close, high):
+            continue
+        out.append({
+            "timestamp": open_time, "open_time": open_time, "close_time": close_time,
+            "open": opn, "high": high, "low": low, "close": close, "volume": volume,
+            "price_source": "MARK_PRICE", "interval": interval,
+        })
+    out.sort(key=lambda item: (item["open_time"], item["close_time"]))
+    deduped: dict[int, dict] = {}
+    for candle in out:
+        deduped[candle["open_time"]] = candle
+    return list(deduped.values())
+
+
 def get_position_mode(*, force_refresh: bool = False, timeout_sec: float | None = None) -> str:
     """Return BingX position mode: HEDGE or ONE_WAY. Never guess on API failure."""
     override = os.environ.get("BINGX_POSITION_MODE", "").strip().upper()
@@ -742,16 +843,42 @@ def position_side_param(direction: str, *, force_refresh: bool = False) -> str:
     return direction if get_position_mode(force_refresh=force_refresh) == "HEDGE" else "BOTH"
 
 
+def _contract_max_leverage(contract: dict[str, Any] | None, direction: str) -> int | None:
+    if not isinstance(contract, dict):
+        return None
+    key = "maxShortLeverage" if str(direction).upper() == "SHORT" else "maxLongLeverage"
+    for field in (key, "maxLeverage"):
+        raw = contract.get(field)
+        try:
+            value = int(float(raw)) if raw not in (None, "") else 0
+        except (TypeError, ValueError, OverflowError):
+            value = 0
+        if value > 0:
+            return value
+    return None
+
+
 def _set_leverage(bx_symbol: str, leverage: int, direction: str = "LONG") -> bool:
     try:
         side = position_side_param(direction)
     except Exception as exc:
         log.error("[BINGX] Cannot determine position mode before leverage: %s", exc)
         return False
-    resp = _request("POST", LEVERAGE_PATH, {"symbol": bx_symbol, "side": side, "leverage": str(leverage)})
+    contract = get_contract(bx_symbol)
+    contract_cap = _contract_max_leverage(contract, direction)
+    effective = min(max(1, int(leverage)), max(1, MAX_LEVERAGE), contract_cap or max(1, MAX_LEVERAGE))
+    if effective != int(leverage):
+        log.warning(
+            "[BINGX] Clamping leverage symbol=%s direction=%s requested=%s configured_max=%s contract_max=%s effective=%s",
+            bx_symbol, direction, leverage, MAX_LEVERAGE, contract_cap, effective,
+        )
+    resp = _request("POST", LEVERAGE_PATH, {"symbol": bx_symbol, "side": side, "leverage": str(effective)})
     if resp.get("code") == 0:
         return True
-    log.error("[BINGX] Leverage failed: side=%s code=%s msg=%s", side, resp.get("code"), resp.get("msg"))
+    # Do not silently retry with a lower leverage here: open_market has already
+    # sized quantity using the selected leverage. A lower exchange setting would
+    # invalidate that sizing and could exceed the configured margin budget.
+    log.error("[BINGX] Leverage failed: symbol=%s side=%s requested=%s effective=%s code=%s msg=%s", bx_symbol, side, leverage, effective, resp.get("code"), resp.get("msg"))
     return False
 
 
@@ -1201,15 +1328,12 @@ def get_fill_orders(
     limit: int = 1000,
     timeout_sec: float | None = None,
 ) -> list[dict]:
-    """Return exchange-confirmed perpetual-swap fills in a time window.
+    """Return exchange-confirmed fills using BingX's paginated fillHistory API.
 
-    Unlike an order-status response, fill history is actual execution evidence and
-    contains per-fill quantity/price/realized-PnL/fee fields.  The tracker uses this
-    endpoint only as a reconciliation path, never as an entry gate.
+    fillHistory is symbol-scoped and supports pageIndex/pageSize. The older
+    allFillOrders endpoint does not document these pagination parameters, so it
+    is retained only for account-wide snapshot aggregation.
     """
-    # Unit tests and offline tooling must not accidentally perform private I/O.
-    # Check credentials before contract resolution because to_bx_symbol() may itself
-    # refresh the contracts cache over the network.
     if not credentials_available():
         return []
     bx = to_bx_symbol(symbol)
@@ -1217,18 +1341,10 @@ def get_fill_orders(
         return []
     start_ms = max(0, int(start_time_ms))
     end_ms = max(start_ms, int(end_time_ms))
-    params: dict[str, Any] = {
-        # Internal position/order quantities are expressed in COIN units. CONT
-        # returns contract-count quantities (e.g. 1,389 for a 138.9-coin AWE
-        # position when multiplier=0.1), which must not be mixed into position
-        # accounting or realized-PnL quantity reconciliation.
-        "tradingUnit": "COIN",
-        "startTs": start_ms,
-        "endTs": end_ms,
-        "currency": "USDT",
-    }
-    if order_id not in (None, ""):
-        params["orderId"] = str(order_id)
+    if end_ms == start_ms:
+        end_ms = start_ms + 1
+    page_size = min(1000, max(1, int(limit)))
+    max_pages = max(1, int(os.environ.get("FILL_HISTORY_MAX_PAGES", str(FILL_HISTORY_DEFAULT_MAX_PAGES))))
     request_timeout = min(
         5.0,
         max(0.2, float(
@@ -1236,30 +1352,102 @@ def get_fill_orders(
             else os.environ.get("FILL_HISTORY_TIMEOUT_SEC", "5")
         )),
     )
-    resp = _request_all_fill_orders(params, timeout_sec=request_timeout)
-    if not isinstance(resp, dict):
-        raise RuntimeError("allFillOrders returned invalid response")
-    try:
-        response_code = int(resp.get("code", -1))
-    except (TypeError, ValueError):
-        response_code = -1
-    if response_code != 0:
-        raise RuntimeError(f"allFillOrders failed: code={response_code} msg={resp.get('msg')}")
-    raw = resp.get("data")
-    rows = _normalize_all_fill_orders_data(raw)
-    if rows is None:
-        raise RuntimeError(
-            "allFillOrders returned unrecognized data shape: "
-            f"{_fill_payload_shape(raw)}"
-        )
 
-    normalized_rows = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        item = _normalize_fill_row(row)
-        item["quantity_unit"] = "COIN"
-        normalized_rows.append(item)
+    normalized_rows: list[dict] = []
+    seen_fill_ids: set[str] = set()
+    seen_fallback_ids: set[tuple] = set()
+    chunk_start = start_ms
+    while chunk_start <= end_ms:
+        chunk_end = min(end_ms, chunk_start + FILL_HISTORY_MAX_WINDOW_MS)
+        seen_pages: set[tuple[str, ...]] = set()
+        for page_index in range(1, max_pages + 1):
+            params: dict[str, Any] = {
+                "symbol": bx,
+                "startTs": chunk_start,
+                "endTs": chunk_end,
+                "pageIndex": page_index,
+                "pageSize": page_size,
+            }
+            if order_id not in (None, ""):
+                params["orderId"] = str(order_id)
+            response = _request(
+                "GET", FILL_HISTORY_PATH, params, signed=True,
+                timeout_sec=request_timeout, retryable=False,
+            )
+            try:
+                code = int(response.get("code", -1)) if isinstance(response, dict) else -1
+            except (TypeError, ValueError):
+                code = -1
+            if code == 109500:
+                time.sleep(ALL_FILL_ORDERS_109500_RETRY_DELAY_SEC)
+                response = _request(
+                    "GET", FILL_HISTORY_PATH, params, signed=True,
+                    timeout_sec=request_timeout, retryable=False,
+                )
+                try:
+                    code = int(response.get("code", -1)) if isinstance(response, dict) else -1
+                except (TypeError, ValueError):
+                    code = -1
+            if code != 0:
+                message = response.get("msg") if isinstance(response, dict) else "invalid response"
+                raise RuntimeError(f"fillHistory failed: code={code} msg={message}")
+            raw = response.get("data")
+            rows = _normalize_all_fill_orders_data(raw)
+            if rows is None:
+                raise RuntimeError(
+                    "fillHistory returned unrecognized data shape: "
+                    f"{_fill_payload_shape(raw)}"
+                )
+            page_fingerprint = tuple(
+                (
+                    str(row.get("tradeId") or row.get("tradeID") or row.get("trade_id") or ""),
+                    str(row.get("orderId") or row.get("order_id") or ""),
+                    str(row.get("time") or row.get("timestamp") or row.get("time_ms") or ""),
+                    str(row.get("price") or row.get("tradePrice") or ""),
+                    str(row.get("qty") or row.get("quantity") or row.get("volume") or ""),
+                )
+                for row in rows if isinstance(row, dict)
+            )
+            if rows and page_fingerprint in seen_pages:
+                message = (
+                    f"fillHistory repeated page for {bx} page={page_index} "
+                    f"chunk={chunk_start}..{chunk_end}; refusing incomplete accounting"
+                )
+                log.error("[BINGX_FILL_HISTORY_REPEAT_PAGE] %s", message)
+                raise RuntimeError(message)
+            if page_fingerprint:
+                seen_pages.add(page_fingerprint)
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                item = _normalize_fill_row(row)
+                item["quantity_unit"] = "COIN"
+                trade_id = str(item.get("trade_id") or "").strip()
+                fallback_id = (
+                    str(item.get("order_id") or ""),
+                    int(item.get("time_ms") or 0),
+                    float(item.get("price") or 0.0),
+                    float(item.get("qty") or 0.0),
+                )
+                if trade_id:
+                    if trade_id in seen_fill_ids:
+                        continue
+                    seen_fill_ids.add(trade_id)
+                else:
+                    if fallback_id in seen_fallback_ids:
+                        continue
+                    seen_fallback_ids.add(fallback_id)
+                normalized_rows.append(item)
+            if len(rows) < page_size:
+                break
+            if page_index == max_pages:
+                raise RuntimeError(
+                    f"fillHistory pagination safety limit reached for {bx} "
+                    f"chunk={chunk_start}..{chunk_end} page_size={page_size} max_pages={max_pages}; refusing partial accounting"
+                )
+        if chunk_end >= end_ms:
+            break
+        chunk_start = chunk_end + 1
     return normalized_rows
 
 
@@ -1659,7 +1847,7 @@ def open_market(
         existing_order = {"status": "error"}
     if existing_order.get("status") == "ok":
         same_order = (
-            existing_order.get("symbol", bx) == bx
+            str(existing_order.get("symbol", bx)).strip().upper().replace("-", "").replace("_", "") == str(bx).strip().upper().replace("-", "").replace("_", "")
             and existing_order.get("side", "") == side
             and existing_order.get("order_type", "") == "MARKET"
             and existing_order.get("position_side", position_side) == position_side
@@ -1684,6 +1872,8 @@ def open_market(
                     "order_status": order_status,
                     "executed_qty": already_executed_qty,
                     "idempotency": "existing_client_order_resolved_before_post",
+                    "contract_multiplier": mult,
+                    "quantity_unit": "COIN",
                     "response": {"code": 0, "data": existing_order},
                     "execution_quote": execution_quote,
                 }
@@ -1698,6 +1888,8 @@ def open_market(
                         "client_order_id": existing_order.get("client_order_id") or client_order_id,
                         "order_status": order_status, "executed_qty": already_executed_qty,
                         "idempotency": "terminal_client_order_with_partial_fill",
+                        "contract_multiplier": mult,
+                        "quantity_unit": "COIN",
                         "response": {"code": 0, "data": existing_order},
                         "execution_quote": execution_quote,
                     }
@@ -1793,6 +1985,10 @@ def open_market(
 
     # Recompute quantity from the final quote, not from a quote captured before leverage/idempotency calls.
     raw_qty = (MARGIN_USDT * leverage) / max(sizing_price * mult, 1e-12)
+    log.info(
+        "[BINGX_QTY_UNIT] symbol=%s qty_unit=COIN contract_multiplier=%s sizing_price=%s raw_qty=%s",
+        bx, mult, sizing_price, raw_qty,
+    )
     q = Decimal(str(raw_qty)).quantize(Decimal(1).scaleb(-prec), rounding=ROUND_DOWN)
     qty = float(q)
     if qty <= 0:
@@ -1819,30 +2015,29 @@ def open_market(
     if min_qty > 0 and qty < min_qty:
         required_margin = (min_qty * sizing_price * mult) / max(leverage, 1)
         return {"status": "skipped_min_qty", "error": f"qty={qty} < min_qty={min_qty} at configured leverage={leverage}", "reason": "exchange_min_quantity", "symbol": bx, "qty": qty, "min_qty": min_qty, "required_margin_usdt": required_margin, "configured_margin_usdt": MARGIN_USDT, "leverage": leverage, "sizing_price": sizing_price, "execution_quote": final_quote}
-    # Every new live entry now creates three independent reduce-only TP orders.
+    # Every new live entry creates one reduce-only order per configured TP leg.
     # Each order must support at least one exchange quantity step even when the
     # contract omits tradeMinQuantity; discovering this only after MARKET fill
     # would force an avoidable emergency close.
     min_tp_leg_qty = _minimum_executable_qty(min_qty, prec)
-    # New entries use TP allocation 50/25/25. The smallest 25% legs determine
-    # the minimum total position; a mere 3*minQty check would distort the
-    # requested allocation by promoting undersized legs to minQty.
+    # The smallest configured TP allocation determines the minimum total
+    # position; promoting undersized legs to minQty would distort the plan.
     required_tp_qty = _minimum_position_qty_for_tp_plan(min_qty, prec, NEW_ENTRY_TP_CLOSE_FRACTIONS)
     if Decimal(str(qty)) < required_tp_qty:
         required_margin = (float(required_tp_qty) * sizing_price * mult) / max(leverage, 1)
         return {
             "status": "skipped_tp_min_qty",
             "error": (
-                f"qty={qty} cannot support 3 TP legs; minimum per leg={float(min_tp_leg_qty)} "
+                f"qty={qty} cannot support {len(NEW_ENTRY_TP_CLOSE_FRACTIONS)} TP legs; minimum per leg={float(min_tp_leg_qty)} "
                 f"at quantityPrecision={prec} and min_qty={min_qty}"
             ),
-            "reason": "tp_three_leg_min_quantity",
+            "reason": "tp_plan_min_quantity",
             "symbol": bx,
             "qty": qty,
             "min_qty": min_qty,
             "min_tp_leg_qty": float(min_tp_leg_qty),
             "required_tp_qty": float(required_tp_qty),
-            "required_tp_leg_count": 3,
+            "required_tp_leg_count": len(NEW_ENTRY_TP_CLOSE_FRACTIONS),
             "required_margin_usdt": required_margin,
             "configured_margin_usdt": MARGIN_USDT,
             "leverage": leverage,
@@ -1949,7 +2144,7 @@ def open_market(
             resolved_order = get_order(symbol, client_order_id=client_order_id)
             if resolved_order.get("status") == "ok":
                 same_order = (
-                    resolved_order.get("symbol", bx) == bx
+                    str(resolved_order.get("symbol", bx)).strip().upper().replace("-", "").replace("_", "") == str(bx).strip().upper().replace("-", "").replace("_", "")
                     and resolved_order.get("side", "") == side
                     and resolved_order.get("order_type", "") == "MARKET"
                     and resolved_order.get("position_side", position_side) == position_side
@@ -1988,6 +2183,8 @@ def open_market(
                                 "client_order_id": resolved_order.get("client_order_id") or client_order_id,
                                 "order_status": order_status, "executed_qty": resolved_qty,
                                 "idempotency": "terminal_client_order_with_partial_fill",
+                                "contract_multiplier": mult,
+                                "quantity_unit": "COIN",
                                 "response": response, "execution_quote": execution_quote,
                                 "order_submit_at_ms": order_submit_at_ms, "historical_order": resolved_order,
                             }
@@ -2075,6 +2272,8 @@ def open_market(
         "executed_qty": executed_qty,
         "response": response,
         "execution_quote": execution_quote,
+        "contract_multiplier": mult,
+        "quantity_unit": "COIN",
         "order_submit_at_ms": order_submit_at_ms,
     }
 
@@ -2195,6 +2394,7 @@ def get_open_protection_directional(
     *,
     timeout_sec: float | None = None,
     retryable: bool = True,
+    orders_snapshot: list[dict[str, Any]] | None = None,
 ) -> dict:
     bx_symbol = to_bx_symbol(symbol)
     direction = str(direction).upper()
@@ -2205,22 +2405,27 @@ def get_open_protection_directional(
     except Exception as exc:
         return {"status": "error", "error": f"position mode unavailable: {exc}", "tp_orders": [], "sl_orders": []}
 
-    resp = _request(
-        "GET",
-        OPEN_ORDERS_PATH,
-        {"symbol": bx_symbol},
-        timeout_sec=timeout_sec,
-        retryable=retryable,
-    )
-    if not _response_code_is_success(resp):
-        code = resp.get("code") if isinstance(resp, dict) else "invalid_response"
-        message = resp.get("msg") if isinstance(resp, dict) else repr(resp)
-        return {"status": "error", "error": f"openOrders failed: code={code} msg={message}", "tp_orders": [], "sl_orders": []}
+    if orders_snapshot is not None:
+        if not isinstance(orders_snapshot, list) or any(not isinstance(row, dict) for row in orders_snapshot):
+            return {"status": "error", "error": "account-wide openOrders snapshot has invalid shape", "tp_orders": [], "sl_orders": []}
+        orders = orders_snapshot
+    else:
+        resp = _request(
+            "GET",
+            OPEN_ORDERS_PATH,
+            {"symbol": bx_symbol},
+            timeout_sec=timeout_sec,
+            retryable=retryable,
+        )
+        if not _response_code_is_success(resp):
+            code = resp.get("code") if isinstance(resp, dict) else "invalid_response"
+            message = resp.get("msg") if isinstance(resp, dict) else repr(resp)
+            return {"status": "error", "error": f"openOrders failed: code={code} msg={message}", "tp_orders": [], "sl_orders": []}
 
-    try:
-        orders = _normalize_orders_list(resp)
-    except Exception as exc:
-        return {"status": "error", "error": f"openOrders response unavailable: {exc}", "tp_orders": [], "sl_orders": []}
+        try:
+            orders = _normalize_orders_list(resp)
+        except Exception as exc:
+            return {"status": "error", "error": f"openOrders response unavailable: {exc}", "tp_orders": [], "sl_orders": []}
 
     tp_orders = []
     sl_orders = []
@@ -2259,7 +2464,7 @@ def get_open_protection_directional(
 def prepare_protection_capacity(symbol: str, direction: str) -> dict:
     """Ensure a flat symbol is not carrying stale engine protection.
 
-    A new trade needs one SL plus three TP legs. Opening the market position first
+    A new trade needs one SL plus one order per configured TP leg. Opening the market position first
     and only then discovering stale TP/SL orders can trigger the exchange order
     limit and force an emergency exit. When no position exists, engine-owned
     protective orders are stale by definition and can be safely cancelled.
@@ -2395,6 +2600,58 @@ def prepare_protection_capacity(symbol: str, direction: str) -> dict:
                 "cancelled_order_ids": cancelled,
             }
 
+    # BingX's account-wide conditional-order ceiling is 200. Keep an
+    # environment-configurable operating threshold below the hard venue limit
+    # (default 180) and reserve enough slots for the actual protection plan.
+    try:
+        open_orders = get_all_open_orders(timeout_sec=5.0, retryable=False)
+    except Exception as exc:
+        return {
+            "status": "error", "symbol": symbol, "direction": direction,
+            "error": f"account-wide openOrders capacity check failed: {type(exc).__name__}: {exc}",
+            "cancelled_order_ids": cancelled,
+        }
+    conditional_types = {
+        "STOP", "STOP_MARKET", "TAKE_PROFIT", "TAKE_PROFIT_MARKET",
+        "TRAILING_STOP_MARKET", "STOP_LOSS", "STOP_LOSS_LIMIT",
+    }
+    conditional_orders = []
+    for row in open_orders:
+        if not isinstance(row, dict):
+            continue
+        order_type = str(row.get("type") or "").strip().upper()
+        has_trigger_price = any(
+            row.get(field) not in (None, "", 0, "0", "0.0")
+            for field in ("stopPrice", "triggerPrice")
+        )
+        if order_type in conditional_types or has_trigger_price:
+            conditional_orders.append(row)
+    required_protection_orders = 1 + len(NEW_ENTRY_TP_CLOSE_FRACTIONS)
+    try:
+        capacity_threshold = max(
+            required_protection_orders,
+            int(os.environ.get("BINGX_CONDITIONAL_ORDER_CAP", "180")),
+        )
+    except (TypeError, ValueError):
+        capacity_threshold = 180
+    projected_conditional_orders = len(conditional_orders) + required_protection_orders
+    if projected_conditional_orders > capacity_threshold:
+        return {
+            "status": "blocked_conditional_order_capacity",
+            "symbol": symbol,
+            "direction": direction,
+            "open_conditional_order_count": len(conditional_orders),
+            "required_new_protection_orders": required_protection_orders,
+            "projected_conditional_order_count": projected_conditional_orders,
+            "conditional_order_threshold": capacity_threshold,
+            "venue_conditional_order_limit": 200,
+            "cancelled_order_ids": cancelled,
+            "error": (
+                f"account-wide conditional order capacity would exceed operating threshold: "
+                f"{len(conditional_orders)} existing + {required_protection_orders} required > {capacity_threshold}"
+            ),
+        }
+
     return {
         "status": "ready",
         "symbol": symbol,
@@ -2402,7 +2659,11 @@ def prepare_protection_capacity(symbol: str, direction: str) -> dict:
         "cancelled_order_ids": cancelled,
         "existing_sl_count": 0,
         "existing_tp_count": 0,
-        "required_new_protection_orders": 3,
+        "open_conditional_order_count": len(conditional_orders),
+        "required_new_protection_orders": required_protection_orders,
+        "projected_conditional_order_count": projected_conditional_orders,
+        "conditional_order_threshold": capacity_threshold,
+        "venue_conditional_order_limit": 200,
     }
 
 
@@ -2878,7 +3139,12 @@ def _parse_top_of_book_payload(resp: Any, symbol: str, source: str) -> tuple[flo
         return None
     if not _valid_quote(bid, ask):
         return None
-    return bid, ask, row.get("time")
+    quote_time = row.get("time")
+    if quote_time in (None, ""):
+        quote_time = row.get("timestamp")
+    if quote_time in (None, ""):
+        quote_time = row.get("T")
+    return bid, ask, quote_time
 
 
 def _parse_depth_top(resp: Any) -> tuple[float, float, Any] | None:
@@ -2904,7 +3170,12 @@ def _parse_depth_top(resp: Any) -> tuple[float, float, Any] | None:
     ask = next((p for p in (_price(x) for x in asks) if p and math.isfinite(p) and p > 0), None)
     if bid is None or ask is None or not _valid_quote(bid, ask):
         return None
-    return bid, ask, data.get("T") or data.get("timestamp") or data.get("time")
+    quote_time = data.get("T")
+    if quote_time in (None, ""):
+        quote_time = data.get("timestamp")
+    if quote_time in (None, ""):
+        quote_time = data.get("time")
+    return bid, ask, quote_time
 
 
 def _safe_exception_message(exc: Exception) -> str:
@@ -2919,6 +3190,26 @@ def _quote_error(source: str, resp: Any, symbol: str) -> str:
     code = resp.get("code") if isinstance(resp, dict) else None
     msg = resp.get("msg") if isinstance(resp, dict) else None
     return f"{source} unavailable: code={code} msg={msg or 'invalid response'}"
+
+
+def _quote_timestamp_field_names(resp: Any, symbol: str) -> list[str]:
+    """Expose timestamp field names for diagnostics without trusting envelope time."""
+    if not isinstance(resp, dict):
+        return []
+    data = resp.get("data")
+    row = None
+    if isinstance(data, dict):
+        nested = data.get("book_ticker") or data.get("bookTicker")
+        row = nested if isinstance(nested, dict) else data
+    elif isinstance(data, list):
+        wanted = str(symbol).upper().replace("-", "").replace("_", "")
+        row = next((item for item in data if isinstance(item, dict)
+                    and str(item.get("symbol", "")).upper().replace("-", "").replace("_", "") == wanted), None)
+        if row is None and len(data) == 1 and isinstance(data[0], dict):
+            row = data[0]
+    if not isinstance(row, dict):
+        return []
+    return sorted(key for key in row if "time" in str(key).casefold() or str(key).casefold() == "t")
 
 
 def _quote_provenance_fields(quote_time: Any, *, observed_at_ms: int | None = None) -> dict[str, Any]:
@@ -2977,12 +3268,15 @@ def _quote_acceptance(quote_time: Any, *, observed_at_ms: int | None = None) -> 
     return True, provenance, None
 
 
-def get_execution_quote(symbol: str, *, min_interval_sec: float | None = None, reference_price: float | None = None) -> dict[str, Any]:
+def get_execution_quote(
+    symbol: str, *, min_interval_sec: float | None = None,
+    reference_price: float | None = None, timeout_sec: float | None = None,
+) -> dict[str, Any]:
     """Return a valid BingX executable top-of-book quote immediately before entry.
 
-    Fallback order is BingX-only: bookTicker -> ticker -> depth. No Binance or
-    candle-close fallback is allowed because entry safety must be based on the
-    execution venue's live market.
+    Fallback order is BingX-only: bookTicker -> depth. The 24h ticker endpoint
+    exposes closeTime for its rolling statistics window, not a live quote-event
+    timestamp, so it is deliberately excluded from executable quote fallback.
     """
     global _LAST_BOOK_TICKER_TS
     bx = to_bx_symbol(symbol)
@@ -3000,7 +3294,7 @@ def get_execution_quote(symbol: str, *, min_interval_sec: float | None = None, r
     def _call(path: str) -> Any:
         return _request(
             "GET", path, {"symbol": bx}, signed=True,
-            timeout_sec=float(os.environ.get("BINGX_BOOK_TICKER_TIMEOUT_SEC", "3")),
+            timeout_sec=max(0.1, float(timeout_sec if timeout_sec is not None else os.environ.get("BINGX_BOOK_TICKER_TIMEOUT_SEC", "3"))),
             retryable=False,
         )
 
@@ -3019,6 +3313,8 @@ def get_execution_quote(symbol: str, *, min_interval_sec: float | None = None, r
             accepted, provenance, rejection_reason = _quote_acceptance(quote_time)
             exchange_time_ms = provenance.get("quote_exchange_time_ms")
             if not accepted:
+                if rejection_reason == "execution_quote_missing_exchange_timestamp":
+                    log.warning("[EXEC_QUOTE_TIMESTAMP_MISSING] %s | source=bookTicker | row_time_fields=%s", bx, _quote_timestamp_field_names(resp, bx))
                 log.warning("[EXEC_QUOTE_REJECT] %s | bookTicker | %s", bx, rejection_reason)
             else:
                 return {
@@ -3032,28 +3328,6 @@ def get_execution_quote(symbol: str, *, min_interval_sec: float | None = None, r
                     **provenance,
                 }
 
-        ticker_resp = _call(TICKER_PATH)
-        attempts.append(("ticker", ticker_resp))
-        parsed = _parse_top_of_book_payload(ticker_resp, bx, "ticker")
-        if parsed is not None:
-            bid, ask, quote_time = parsed
-            accepted, provenance, rejection_reason = _quote_acceptance(quote_time)
-            exchange_time_ms = provenance.get("quote_exchange_time_ms")
-            if not accepted:
-                log.warning("[EXEC_QUOTE_REJECT] %s | ticker | %s", bx, rejection_reason)
-            else:
-                log.warning("[EXEC_QUOTE_FALLBACK] %s | bookTicker invalid/unavailable -> ticker", bx)
-                return {
-                    "status": "ok", "symbol": bx, "bid": bid, "ask": ask,
-                    "spread_pct": ((ask - bid) / bid * 100.0) if bid > 0 else None,
-                    "time": quote_time, "last_price": None, "quote_source": "ticker",
-                    "quote_freshness_status": provenance.get("quote_freshness_status"),
-                    "quote_unknown_age_policy": provenance.get("quote_unknown_age_policy"),
-                    "quote_sources_attempted": [source for source, _ in attempts],
-                    "quote_fallback_reason": _quote_error("bookTicker", attempts[0][1], bx) if attempts else "bookTicker_invalid",
-                    **provenance,
-                }
-
         depth_resp = _call(DEPTH_PATH)
         attempts.append(("depth", depth_resp))
         parsed = _parse_depth_top(depth_resp)
@@ -3062,9 +3336,11 @@ def get_execution_quote(symbol: str, *, min_interval_sec: float | None = None, r
             accepted, provenance, rejection_reason = _quote_acceptance(quote_time)
             exchange_time_ms = provenance.get("quote_exchange_time_ms")
             if not accepted:
+                if rejection_reason == "execution_quote_missing_exchange_timestamp":
+                    log.warning("[EXEC_QUOTE_TIMESTAMP_MISSING] %s | source=depth | row_time_fields=%s", bx, _quote_timestamp_field_names(resp, bx))
                 log.warning("[EXEC_QUOTE_REJECT] %s | depth | %s", bx, rejection_reason)
             else:
-                log.warning("[EXEC_QUOTE_FALLBACK] %s | bookTicker/ticker invalid -> depth", bx)
+                log.warning("[EXEC_QUOTE_FALLBACK] %s | bookTicker invalid -> depth", bx)
                 return {
                     "status": "ok", "symbol": bx, "bid": bid, "ask": ask,
                     "spread_pct": ((ask - bid) / bid * 100.0) if bid > 0 else None,
@@ -3079,7 +3355,7 @@ def get_execution_quote(symbol: str, *, min_interval_sec: float | None = None, r
     details = "; ".join(_quote_error(source, response, bx) for source, response in attempts)
     return {
         "status": "error",
-        "error": f"BingX executable quote unavailable after bookTicker->ticker->depth | {details}",
+        "error": f"BingX executable quote unavailable after bookTicker->depth | {details}",
         "symbol": bx,
         "quote_sources_attempted": [source for source, _ in attempts],
     }
@@ -3526,6 +3802,7 @@ def fetch_research_market_context(
     depth_limit: int = 20,
     trades_limit: int = 100,
     timeout_sec: float = 3.0,
+    capture_phase: str = "PRE_EXECUTION",
 ) -> dict[str, Any]:
     """Collect a decision-time BingX market snapshot for research only.
 
@@ -3547,8 +3824,12 @@ def fetch_research_market_context(
         "captured_at_ms": captured_ms,
         "captured_at": datetime.fromtimestamp(captured_ms / 1000.0, tz=timezone.utc).isoformat(),
         "capture_started_at_ms": captured_ms,
-        "capture_phase": "PRE_EXECUTION",
-        "feature_time_semantics": "PRE_EXECUTION_CONTEXT_NOT_TRIGGER_BOUNDARY",
+        "capture_phase": str(capture_phase or "PRE_EXECUTION").upper(),
+        "feature_time_semantics": (
+            "POST_ORDER_ACK_CONTEXT_NOT_PRE_ENTRY"
+            if str(capture_phase or "").upper() == "POST_ORDER_ACK"
+            else "PRE_EXECUTION_CONTEXT_NOT_TRIGGER_BOUNDARY"
+        ),
         "status": "ok",
         "errors": [],
         "endpoint_status": {},
@@ -3623,6 +3904,99 @@ def fetch_research_market_context(
     return _research_sanitize(result)
 
 
+def _load_income_cursor_ms() -> int | None:
+    path = Path(INCOME_CURSOR_PATH)
+    with _INCOME_CURSOR_LOCK:
+        if not path.exists():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            value = int(payload.get("next_start_ms"))
+            if value < 0:
+                raise ValueError("negative cursor")
+            return value if value > 0 else None
+        except Exception as exc:
+            raise RuntimeError(f"income cursor is unreadable; refusing to skip fund-flow history: {type(exc).__name__}: {exc}") from exc
+
+
+def _save_income_cursor_ms(next_start_ms: int) -> None:
+    path = Path(INCOME_CURSOR_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": 1,
+        "next_start_ms": int(next_start_ms),
+        "updated_at_ms": int(time.time() * 1000),
+    }
+    tmp_path = path.with_name(path.name + ".tmp")
+    with _INCOME_CURSOR_LOCK:
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp_path, path)
+
+
+def _query_income_window(start_ms: int, end_ms: int, *, timeout_sec: float) -> list[dict]:
+    """Fetch one income window, splitting saturated 1000-row responses to avoid truncation."""
+    response = _request(
+        "GET", INCOME_PATH,
+        {"startTime": int(start_ms), "endTime": int(end_ms), "limit": 1000},
+        signed=True, timeout_sec=timeout_sec, retryable=False,
+    )
+    if not isinstance(response, dict) or int(response.get("code", -1)) != 0:
+        code = response.get("code") if isinstance(response, dict) else "invalid"
+        message = response.get("msg") if isinstance(response, dict) else "invalid response"
+        raise RuntimeError(f"income query failed: code={code} msg={message}")
+    rows = response.get("data")
+    if not isinstance(rows, list):
+        raise RuntimeError(f"income query returned unrecognized data shape: {_fill_payload_shape(rows)}")
+    if len(rows) < 1000:
+        return [row for row in rows if isinstance(row, dict)]
+    if end_ms - start_ms <= 1:
+        raise RuntimeError("income query reached 1000-row limit in a 1ms window; refusing incomplete account history")
+    midpoint = (int(start_ms) + int(end_ms)) // 2
+    left = _query_income_window(start_ms, midpoint, timeout_sec=timeout_sec)
+    right = _query_income_window(midpoint + 1, end_ms, timeout_sec=timeout_sec)
+    return left + right
+
+
+def _fetch_income_backfill(captured_ms: int, lookback_minutes: int, *, timeout_sec: float) -> dict[str, Any]:
+    """Fetch one <=15m slice from a durable cursor; subsequent scans drain longer gaps."""
+    cursor = _load_income_cursor_ms()
+    lookback_ms = max(15, min(60, int(lookback_minutes))) * 60 * 1000
+    if cursor is None or cursor > captured_ms or captured_ms - cursor > INCOME_BACKFILL_MAX_AGE_MS:
+        start_ms = max(0, int(captured_ms) - lookback_ms)
+    else:
+        start_ms = max(0, int(cursor))
+    if start_ms >= int(captured_ms):
+        return {
+            "status": "ok", "rows": [], "start_ms": int(captured_ms),
+            "end_ms": int(captured_ms), "next_start_ms": start_ms,
+            "backfill_pending": False,
+        }
+    end_ms = min(int(captured_ms), start_ms + INCOME_BACKFILL_CHUNK_MS - 1)
+    rows = _query_income_window(start_ms, end_ms, timeout_sec=timeout_sec)
+    next_start_ms = end_ms + 1
+    _save_income_cursor_ms(next_start_ms)
+    deduped: list[dict] = []
+    seen: set[tuple] = set()
+    for row in rows:
+        key = (
+            str(row.get("tranId") or ""),
+            str(row.get("time") or ""),
+            str(row.get("incomeType") or ""),
+            str(row.get("symbol") or ""),
+            str(row.get("income") or ""),
+            str(row.get("tradeId") or ""),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(row)
+    return {
+        "status": "ok", "rows": deduped, "start_ms": start_ms,
+        "end_ms": end_ms, "next_start_ms": next_start_ms,
+        "backfill_pending": next_start_ms < int(captured_ms),
+    }
+
+
 def fetch_research_account_snapshot() -> dict[str, Any]:
     """Collect a read-only BingX futures account snapshot for research/risk attribution.
 
@@ -3674,12 +4048,12 @@ def fetch_research_account_snapshot() -> dict[str, Any]:
         result["status"] = "partial"
         result["errors"].append(f"balance:{type(exc).__name__}:{exc}")
 
-    activity_lookback_min = max(5, min(60, int(os.environ.get("RESEARCH_ACCOUNT_ACTIVITY_LOOKBACK_MINUTES", "15"))))
+    activity_lookback_min = max(15, min(60, int(os.environ.get("RESEARCH_ACCOUNT_ACTIVITY_LOOKBACK_MINUTES", "60"))))
     activity_start_ms = max(0, captured_ms - activity_lookback_min * 60 * 1000)
     activity_end_ms = captured_ms
     try:
         fills = _request_all_fill_orders(
-            {"tradingUnit": "COIN", "startTs": activity_start_ms, "endTs": activity_end_ms, "currency": "USDT"},
+            {"tradingUnit": "COIN", "startTs": activity_start_ms, "endTs": activity_end_ms},
             timeout_sec=min(5.0, float(os.environ.get("RESEARCH_ACCOUNT_TIMEOUT_SEC", "5"))),
         )
         if isinstance(fills, dict) and int(fills.get("code", -1)) == 0:
@@ -3776,11 +4150,15 @@ def fetch_research_account_snapshot() -> dict[str, Any]:
         result.setdefault("errors", []).append(f"fills:{type(exc).__name__}:{exc}")
 
     try:
-        income = _request(
-            "GET", INCOME_PATH,
-            {"startTime": activity_start_ms, "endTime": activity_end_ms, "limit": 1000},
-            signed=True, timeout_sec=min(5.0, float(os.environ.get("RESEARCH_ACCOUNT_TIMEOUT_SEC", "5"))), retryable=False,
+        income_backfill = _fetch_income_backfill(
+            captured_ms, activity_lookback_min,
+            timeout_sec=min(5.0, float(os.environ.get("RESEARCH_ACCOUNT_TIMEOUT_SEC", "5"))),
         )
+        income = {"code": 0, "data": income_backfill.get("rows", [])}
+        result["recent_income_window_start_ms"] = income_backfill.get("start_ms")
+        result["recent_income_window_end_ms"] = income_backfill.get("end_ms")
+        result["recent_income_cursor_next_start_ms"] = income_backfill.get("next_start_ms")
+        result["recent_income_backfill_pending"] = bool(income_backfill.get("backfill_pending"))
         if isinstance(income, dict) and int(income.get("code", -1)) == 0:
             raw_rows = income.get("data") if isinstance(income.get("data"), list) else []
             income_rows = []
@@ -3827,7 +4205,7 @@ def fetch_research_account_snapshot() -> dict[str, Any]:
     try:
         forced = _request(
             "GET", FORCE_ORDERS_PATH,
-            {"currency": "USDT", "startTime": activity_start_ms, "endTime": activity_end_ms, "limit": 100},
+            {"startTime": activity_start_ms, "endTime": activity_end_ms, "limit": 100},
             signed=True, timeout_sec=min(5.0, float(os.environ.get("RESEARCH_ACCOUNT_TIMEOUT_SEC", "5"))), retryable=False,
         )
         if isinstance(forced, dict) and int(forced.get("code", -1)) == 0:
@@ -3941,14 +4319,35 @@ def _current_close_price(symbol: str) -> float | None:
         log.warning("[BINGX] Failed to read current 1m price for %s: %s", symbol, exc)
         return None
 
-    if not rows:
-        return None
-    try:
-        price = float(rows[-1].get("close", 0) or 0)
-    except (TypeError, ValueError):
-        return None
+    if rows:
+        try:
+            price = float(rows[-1].get("close", 0) or 0)
+        except (TypeError, ValueError):
+            price = 0.0
+        if math.isfinite(price) and price > 0:
+            return price
 
-    return price if (math.isfinite(price) and price > 0) else None
+    # A missing/invalid 1m candle is not evidence that the market price is
+    # unavailable. Fall back to the fresh ticker before classifying a TP as
+    # crossed or returning SL_ONLY.
+    try:
+        bx = to_bx_symbol(symbol)
+        response = _request("GET", TICKER_PATH, {"symbol": bx}, signed=False, timeout_sec=2.0, retryable=False)
+        data = response.get("data") if isinstance(response, dict) else None
+        if isinstance(data, list):
+            data = next((row for row in data if isinstance(row, dict) and str(row.get("symbol", "")).upper().replace("-", "") == str(bx).upper().replace("-", "")), None)
+        if isinstance(data, dict):
+            for key in ("lastPrice", "last", "price", "close"):
+                try:
+                    price = float(data.get(key) or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(price) and price > 0:
+                    log.warning("[BINGX] 1m close unavailable for %s; using ticker %s", symbol, key)
+                    return price
+    except Exception as exc:
+        log.warning("[BINGX] ticker fallback failed for %s: %s", symbol, exc)
+    return None
 
 
 
@@ -4172,6 +4571,8 @@ def _verify_market_reduce_order(
 def ensure_directional_protection(
     symbol: str, direction: str, avg_price: float, qty: float,
     stop_loss_pct: float, tp_levels: list, trade_id: str | None = None,
+    *, initial_entry: bool = True,
+    open_orders_snapshot: list[dict[str, Any]] | None = None,
 ) -> dict:
     direction = str(direction).upper()
     if direction not in {"LONG", "SHORT"}:
@@ -4216,7 +4617,9 @@ def ensure_directional_protection(
     if position_qty <= 0 or (min_qty > 0 and position_qty < min_qty):
         return {"status": "error", "error": f"qty={position_qty} < minQty={min_qty}"}
 
-    existing = get_open_protection_directional(symbol, direction)
+    existing = get_open_protection_directional(
+        symbol, direction, orders_snapshot=open_orders_snapshot,
+    )
     if existing.get("status") != "ok":
         # An exchange read failure does not prove that protective orders are
         # absent. Reconciliation must preserve the live position and retry once
@@ -4332,6 +4735,7 @@ def ensure_directional_protection(
             "side": "SELL" if direction == "LONG" else "BUY",
             "positionSide": position_side_param(direction),
             "type": "STOP_MARKET",
+            "workingType": "MARK_PRICE",
             "stopPrice": _format_price(sl_price, price_precision),
             "quantity": _format_qty(position_qty, precision),
             "clientOrderId": client_order_id,
@@ -4606,8 +5010,7 @@ def ensure_directional_protection(
                 "[BINGX] TP target already crossed during initial protection for %s %s: price=%s current=%s",
                 symbol, leg, _format_price(tp_price, price_precision), _format_price(current_price, price_precision),
             )
-            return {
-                "status": "PROTECTION_FAILED",
+            crossed_result = {
                 "symbol": symbol,
                 "bx_symbol": bx_symbol,
                 "direction": direction,
@@ -4615,10 +5018,18 @@ def ensure_directional_protection(
                 "qty": position_qty,
                 "sl_result": sl_result,
                 "tp_orders": tp_results,
-                "error": f"tp_target_crossed_before_initial_protection: leg={leg} tp={tp_price} current={current_price}",
+                "error": f"tp_target_crossed_before_protection: leg={leg} tp={tp_price} current={current_price}",
                 "failed_leg": leg,
                 "failure_class": "TP_TARGET_CROSSED_BEFORE_PROTECTION",
             }
+            if not initial_entry:
+                crossed_result["status"] = "SL_ONLY"
+                crossed_result["tp_crossed_during_reconciliation"] = True
+                log.warning("[BINGX] TP target crossed during live reconciliation for %s %s; verified SL retained", symbol, leg)
+                return crossed_result
+            crossed_result["status"] = "PROTECTION_FAILED"
+            crossed_result["error"] = f"tp_target_crossed_before_initial_protection: leg={leg} tp={tp_price} current={current_price}"
+            return crossed_result
 
         client_order_id = (
             _repair_client_order_id(base_client_order_id)
