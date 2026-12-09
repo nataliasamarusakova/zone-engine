@@ -27,6 +27,10 @@ jobs:
       BINGX_MARGIN_USDT: "1"
       BINGX_LEVERAGE: "10"
       BINGX_MAX_LEVERAGE: "10"
+      # Exchange hard cap is 200 conditional orders; stop admitting entries at 180.
+      BINGX_CONDITIONAL_ORDER_CAP: "180"
+      # A 10% adverse move at 10x consumes ~100% initial margin before
+      # maintenance margin, fees and slippage; liquidation can precede the SL.
       EXECUTION_ENABLED: "true"
       MAX_SCAN_SYMBOLS: "0"
       WATCHLIST_ONLY: "false"
@@ -41,6 +45,10 @@ jobs:
       MAX_SIGNAL_AGE_BARS: "0"
       MAX_SIGNAL_RISK_PCT: "10.00"
       FIXED_STOP_PCT: "10.00"
+      TP1_PCT: ${{ vars.TP1_PCT || '3.0' }}
+      TP2_PCT: ${{ vars.TP2_PCT || '6.0' }}
+      TP1_FRACTION: ${{ vars.TP1_FRACTION || '0.50' }}
+      TP2_FRACTION: ${{ vars.TP2_FRACTION || '0.50' }}
       MAX_ENTRY_SLIPPAGE_PCT: "1.00"
       MAX_ENTRY_SIGNAL_DISPLACEMENT_PCT: "1.00"
       EXECUTION_QUOTE_MAX_AGE_SEC: "2.0"
@@ -70,7 +78,8 @@ jobs:
       TREND_FILTER_SLOPE_LOOKBACK_4H: "6"
       TREND_FILTER_HISTORY_BUFFER_BARS: "12"
       TREND_FILTER_REQUIRE_PERSISTENCE: "false"
-      ENTRY_CONTEXT_TELEMETRY_ENABLED: "false"
+      ENTRY_CONTEXT_TELEMETRY_ENABLED: "true"
+      CROSS_VENUE_BASIS_SHADOW_ENABLED: "true"
       ENTRY_CONTEXT_DEPTH_LEVELS: "20"
       TELEGRAM_FUNDING_MAX_AGE_SEC: "300"
       MTF_ZONE_CONFLUENCE_MAX_DISTANCE_PCT: "3.0"
@@ -294,18 +303,34 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Cache pip
+      - name: Cache Python virtual environment
+        id: cache_python_env
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-py311-${{ hashFiles('requirements.txt') }}
+
+      - name: Cache pip downloads
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: pip-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+          key: pip-${{ runner.os }}-py311-${{ hashFiles('requirements.txt') }}
           restore-keys: |
-            pip-${{ runner.os }}-
+            pip-${{ runner.os }}-py311-
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          set -euo pipefail
+          if [ ! -x .venv/bin/python ]; then
+            python -m venv .venv
+          fi
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          if [ "${{ steps.cache_python_env.outputs.cache-hit }}" != "true" ]; then
+            .venv/bin/python -m pip install --upgrade pip
+            .venv/bin/python -m pip install -r requirements.txt
+          else
+            echo "Restored dependency-complete .venv from exact requirements/Python cache key."
+          fi
 
       - name: Initialize guarded clean runtime on empty BingX VST
         id: clean_start_bootstrap
@@ -511,6 +536,18 @@ jobs:
             exit 1
           fi
           echo "Quality gate passed."
+
+      - name: Run engine
+        id: run_engine
+        env:
+          EXECUTION_ENABLED: ${{ steps.restore_runtime_state.outputs.mode == 'artifact' && 'true' || 'false' }}
+          FUNDAMENTAL_WHITELIST_ENABLED: "false"
+          # Keep the explicitly tested production entry semantics: a 5m touch
+          # creates the signal and the trigger-bar close is the market-entry
+          # reference. Do not silently change this to midpoint execution.
+          # The structure-room gate comes from the top-level env (1.20R).
+          ZONE_TRIGGER_MODE: "zone"
+        run: python run_once.py
 
       - name: Restore fingerprint-matched cumulative retention archive
         id: restore_retention_archive
@@ -734,18 +771,6 @@ jobs:
           --archive-dir data/retention_archive
           --state-file data/retention_archive_state.json
           --github-output "$GITHUB_OUTPUT"
-
-      - name: Run engine
-        id: run_engine
-        env:
-          EXECUTION_ENABLED: ${{ steps.restore_runtime_state.outputs.mode == 'artifact' && 'true' || 'false' }}
-          FUNDAMENTAL_WHITELIST_ENABLED: "false"
-          # Keep the explicitly tested production entry semantics: a 5m touch
-          # creates the signal and the trigger-bar close is the market-entry
-          # reference. Do not silently change this to midpoint execution.
-          # The structure-room gate comes from the top-level env (1.20R).
-          ZONE_TRIGGER_MODE: "zone"
-        run: python run_once.py
 
       - name: Update research outcomes
         id: research_outcomes
