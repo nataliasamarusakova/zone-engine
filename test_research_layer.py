@@ -264,7 +264,7 @@ def test_update_outcomes_is_idempotent_against_existing_outcome_and_duplicate_ob
     (tmp_path / "zone_observations.jsonl").write_text(json.dumps(obs) + "\n" + json.dumps(obs) + "\n", encoding="utf-8")
     bars = []
     base = pd.Timestamp("2026-01-01T00:05:00Z")
-    for i in range(289):
+    for i in range(865):
         ts = base + pd.Timedelta(minutes=5 * i)
         bars.append({"symbol": "TEST-USDT", "provider": "binance", "timestamp": ts.isoformat(), "close_time": (ts + pd.Timedelta(minutes=5)).isoformat(), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1.0})
     (tmp_path / "market_bars_5m.jsonl").write_text("\n".join(json.dumps(x) for x in bars) + "\n", encoding="utf-8")
@@ -272,8 +272,37 @@ def test_update_outcomes_is_idempotent_against_existing_outcome_and_duplicate_ob
     n2, total2 = research_forward.update_outcomes(write=True)
     assert n1 == 1 and total1 == 1
     assert n2 == 0 and total2 == 1
+    stored = json.loads((tmp_path / "research_outcomes.jsonl").read_text().splitlines()[0])
+    assert stored["forward_path_complete_72h"] is True
+    assert stored["forward_return_2880m_pct"] is not None
+    assert stored["forward_return_4320m_pct"] is not None
     assert len((tmp_path / "research_outcomes.jsonl").read_text().splitlines()) == 1
 
+
+
+def test_forward_72h_completion_gate_and_horizons():
+    import research_forward
+    obs_ts = pd.Timestamp("2026-01-01T00:00:00Z")
+    observation = {"observation_id": "OBS_72H", "symbol": "TEST-USDT", "direction": "LONG", "event_type": "SIGNAL_CREATED", "observation_ts": obs_ts.isoformat(), "reference_price": 100.0}
+    times = pd.date_range(obs_ts + pd.Timedelta(minutes=5), periods=865, freq="5min")
+    bars = pd.DataFrame({"timestamp": times, "close_time": times + pd.Timedelta(minutes=5) - pd.Timedelta(milliseconds=1), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1.0})
+    index = research_forward._BarIndex(bars)
+    partial_index = research_forward._BarIndex(bars.iloc[:289])
+    assert research_forward._calculate_forward_outcome_indexed(observation, partial_index, require_complete_72h=True) is None
+    final = research_forward._calculate_forward_outcome_indexed(observation, index, require_complete_72h=True)
+    assert final is not None
+    assert final["forward_path_complete_24h"] is True
+    assert final["forward_path_complete_72h"] is True
+    assert final["forward_return_2880m_pct"] is not None
+    assert final["forward_return_4320m_pct"] is not None
+
+
+def test_expected_path_grid_handles_binance_59_999_close_boundary():
+    import research_forward
+    target = pd.Timestamp("2026-01-01T00:59:59.999Z")
+    first, last, count = research_forward._expected_path_grid(int(pd.Timestamp("2026-01-01T00:05:00Z").value), int(target.value), None)
+    assert pd.Timestamp(last, unit="ns", tz="UTC") == pd.Timestamp("2026-01-01T00:55:00Z")
+    assert count == 10
 
 def test_forward_excludes_partial_bar_opened_before_observation():
     obs_ts = pd.Timestamp("2026-01-01T00:04:00Z")
@@ -757,6 +786,12 @@ def test_fetch_research_account_snapshot_collects_read_only_fields_without_loggi
     assert snap["taker_commission_rate"] == pytest.approx(0.0005)
     assert snap["maker_commission_rate"] == pytest.approx(0.0002)
     assert all(call[3] is True for call in calls)
+    all_fill_call = next(call for call in calls if call[1] == bingx.ALL_FILL_ORDERS_PATH)
+    force_call = next(call for call in calls if call[1] == bingx.FORCE_ORDERS_PATH)
+    assert "currency" not in all_fill_call[2]
+    assert "currency" not in force_call[2]
+    income_call = next(call for call in calls if call[1] == bingx.INCOME_PATH)
+    assert income_call[2]["endTime"] - income_call[2]["startTime"] < bingx.INCOME_BACKFILL_CHUNK_MS
     rendered = json.dumps(snap, ensure_ascii=False)
     assert "TEST_SECRET_SENTINEL" not in rendered
 
@@ -764,6 +799,7 @@ def test_fetch_research_account_snapshot_collects_read_only_fields_without_loggi
 def test_fetch_research_account_snapshot_falls_back_to_realized_pnl_income(monkeypatch):
     from event_engine import bingx
     monkeypatch.setattr(bingx, "get_credentials", lambda: ("TEST_PUBLIC_KEY", "TEST_SECRET"))
+    monkeypatch.setattr(bingx.time, "sleep", lambda *_args, **_kwargs: None)
 
     def fake_request(method, path, params=None, signed=True, **kwargs):
         if path == bingx.BALANCE_PATH:
@@ -1064,6 +1100,79 @@ def test_observation_generation_does_not_claim_execution_age(tmp_path, monkeypat
     assert out["features"]["trigger_to_observation_minutes"] == pytest.approx(5.0)
 
 
+
+
+def test_mark_price_bars_persist_to_separate_price_basis_journals(tmp_path, monkeypatch):
+    from event_engine import research
+    one_path, five_path = tmp_path / "mark_1m.jsonl", tmp_path / "mark_5m.jsonl"
+    monkeypatch.setattr(research, "MARK_PRICE_BARS_1M_PATH", one_path)
+    monkeypatch.setattr(research, "MARK_PRICE_BARS_5M_PATH", five_path)
+    now = pd.Timestamp.now(tz="UTC").floor("min")
+    one = [{"timestamp": int((now - pd.Timedelta(minutes=1)).timestamp() * 1000), "close_time": int((now - pd.Timedelta(milliseconds=1)).timestamp() * 1000), "open": 100, "high": 102, "low": 99, "close": 101, "volume": 0, "price_source": "MARK_PRICE"}]
+    contract = [{**one[0], "price_source": "CONTRACT"}]
+    assert research.persist_mark_price_bars("BTC-USDT", "1m", contract) == 0
+    assert research.persist_mark_price_bars("BTC-USDT", "1m", one) == 1
+    assert research.persist_mark_price_bars("BTC-USDT", "1m", one) == 0
+    assert research.persist_mark_price_bars("BTC-USDT", "5m", [{**one[0], "price_source": "MARK_PRICE"}]) == 1
+    row = json.loads(one_path.read_text(encoding="utf-8").splitlines()[0])
+    assert row["record_type"] == "MARK_PRICE_BAR"
+    assert row["price_basis"] == "MARK_PRICE"
+    assert row["provider"] == "bingx_mark_price"
+    assert not (tmp_path / "market_bars_5m.jsonl").exists()
+
+
+def test_update_outcomes_migrates_old_24h_processed_ids_to_72h_pending(tmp_path, monkeypatch):
+    import research_forward
+    from event_engine import research
+    obs = {
+        "observation_id": "OBS_OLD_24H", "event_id": "EVT_OLD", "scan_id": "SCAN_OLD",
+        "event_type": "SIGNAL_CREATED", "symbol": "TEST-USDT", "direction": "LONG",
+        "provider": "binance", "source": "test", "observation_ts": "2026-01-01T00:00:00Z",
+        "reference_price": 100.0, "decision_boundary_kind": "CLOSED_5M_TRIGGER_CLOSE",
+    }
+    state_path = tmp_path / "research_outcome_state.json"
+    outcomes_path = tmp_path / "research_outcomes.jsonl"
+    obs_path = tmp_path / "zone_observations.jsonl"
+    bars_path = tmp_path / "market_bars_5m.jsonl"
+    monkeypatch.setattr(research, "RESEARCH_OUTCOME_STATE_PATH", state_path)
+    monkeypatch.setattr(research, "RESEARCH_OUTCOMES_PATH", outcomes_path)
+    monkeypatch.setattr(research, "ZONE_OBSERVATIONS_PATH", obs_path)
+    monkeypatch.setattr(research, "MARKET_BARS_5M_PATH", bars_path)
+    monkeypatch.setattr(research, "RESEARCH_MANIFEST_PATH", tmp_path / "manifest.json")
+    state_path.write_text(json.dumps({"processed_observation_ids": [obs["observation_id"]], "outcome_state_bootstrap_v1": True}), encoding="utf-8")
+    obs_path.write_text("", encoding="utf-8")
+    old_outcome = {**obs, "outcome_id": "OUT_OLD_24H", "record_type": "FORWARD_OUTCOME", "outcome_class": "SIGNAL_FORWARD_OUTCOME", "forward_path_complete_24h": True, "forward_path_complete_72h": False, "data_last_ts": "2026-01-02T00:00:00Z"}
+    outcomes_path.write_text(json.dumps(old_outcome) + "\n", encoding="utf-8")
+    start = pd.Timestamp(obs["observation_ts"])
+    bars = []
+    for i in range(865):
+        ts = start + pd.Timedelta(minutes=5 * i)
+        bars.append({"symbol": "TEST-USDT", "provider": "binance", "timestamp": ts.isoformat(), "close_time": (ts + pd.Timedelta(minutes=5) - pd.Timedelta(milliseconds=1)).isoformat(), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1.0})
+    bars_path.write_text("\n".join(json.dumps(row) for row in bars) + "\n", encoding="utf-8")
+    monkeypatch.setattr(research_forward.pd.Timestamp, "now", lambda *a, **k: pd.Timestamp("2026-01-04T01:00:00Z"))
+    ready, _ = research_forward.update_outcomes(write=True)
+    assert ready == 1
+    rows = [json.loads(line) for line in outcomes_path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 2
+    assert rows[-1]["observation_id"] == obs["observation_id"]
+    assert rows[-1]["forward_path_complete_72h"] is True
+    saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert obs["observation_id"] in saved_state["processed_observation_ids"]
+
+def test_pending_forward_symbols_reads_72h_pending_state_without_raw_journal(tmp_path, monkeypatch):
+    from event_engine import research
+    state_path = tmp_path / "research_outcome_state.json"
+    journal_path = tmp_path / "zone_observations.jsonl"
+    now = pd.Timestamp.now(tz="UTC")
+    state_path.write_text(json.dumps({"pending_observations_v1": {
+        "OBS_72H_PENDING": {"observation_ts": (now - pd.Timedelta(hours=48)).isoformat(), "symbol": "BTC-USDT"},
+        "OBS_EXPIRED": {"observation_ts": (now - pd.Timedelta(hours=73)).isoformat(), "symbol": "ETH-USDT"},
+    }}), encoding="utf-8")
+    journal_path.write_text("", encoding="utf-8")
+    monkeypatch.setattr(research, "RESEARCH_OUTCOME_STATE_PATH", state_path)
+    monkeypatch.setattr(research, "ZONE_OBSERVATIONS_PATH", journal_path)
+    assert research.pending_forward_symbols() == {"BTC-USDT"}
+
 def test_pending_forward_symbols_identifies_recent_observations(tmp_path, monkeypatch):
     import event_engine.research as research
     monkeypatch.setattr(research, "ZONE_OBSERVATIONS_PATH", tmp_path / "zone_observations.jsonl")
@@ -1281,7 +1390,7 @@ def test_forward_observation_cursor_only_scans_appended_rows(tmp_path: Path, mon
     obs1 = {"observation_id": "OBS_CURSOR_1", "event_id": "E1", "scan_id": "S", "event_type": "SIGNAL_CREATED", "symbol": "TEST-USDT", "provider": "binance", "direction": "LONG", "observation_ts": base.isoformat(), "reference_price": 100.0}
     (tmp_path / "zone_observations.jsonl").write_text(json.dumps(obs1) + "\n", encoding="utf-8")
     bars = []
-    for i in range(289):
+    for i in range(865):
         ts = base + pd.Timedelta(minutes=5 * (i + 1))
         bars.append({"symbol": "TEST-USDT", "provider": "binance", "timestamp": ts.isoformat(), "close_time": (ts + pd.Timedelta(minutes=5)).isoformat(), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1.0})
     (tmp_path / "market_bars_5m.jsonl").write_text("".join(json.dumps(x) + "\n" for x in bars), encoding="utf-8")
@@ -1381,7 +1490,7 @@ def test_pending_observation_can_be_replayed_without_raw_journal(tmp_path, monke
 
     bars = []
     start = pd.Timestamp(ts)
-    for i in range(289):
+    for i in range(865):
         t = start + pd.Timedelta(minutes=5*i)
         close = 100.0 + i*0.01
         bars.append({"timestamp": t, "open": close, "high": close+0.02, "low": close-0.02, "close": close, "volume": 1.0})
@@ -1389,8 +1498,8 @@ def test_pending_observation_can_be_replayed_without_raw_journal(tmp_path, monke
     monkeypatch.setattr(research, "ZONE_OBSERVATIONS_PATH", obs_path)
     monkeypatch.setattr(research, "RESEARCH_OUTCOME_STATE_PATH", state_path)
     monkeypatch.setattr(research, "RESEARCH_OUTCOMES_PATH", outcomes_path)
-    monkeypatch.setattr(research_forward, "_load_bars", lambda symbols: {"BTC-USDT|binance": pd.DataFrame(bars)})
-    monkeypatch.setattr(research_forward.pd.Timestamp, "now", lambda *args, **kwargs: pd.Timestamp("2026-09-21T02:00:00Z"))
+    monkeypatch.setattr(research_forward, "_load_bars", lambda symbols, observations=None: {"BTC-USDT|binance": pd.DataFrame(bars)})
+    monkeypatch.setattr(research_forward.pd.Timestamp, "now", lambda *args, **kwargs: pd.Timestamp("2026-09-23T01:00:00Z"))
 
     ready, _ = research_forward.update_outcomes(write=True)
     assert ready == 1
@@ -1612,7 +1721,7 @@ def test_forward_invalid_timestamp_is_terminal_not_pending(tmp_path, monkeypatch
         "close_time": pd.Timestamp("2026-10-07T00:05:00Z"),
         "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1.0,
     }])
-    monkeypatch.setattr(research_forward, "_load_bars", lambda symbols: {"TEST-USDT|binance": one})
+    monkeypatch.setattr(research_forward, "_load_bars", lambda symbols, observations=None: {"TEST-USDT|binance": one})
     monkeypatch.setattr(research_forward.pd.Timestamp, "now", lambda *args, **kwargs: pd.Timestamp("2026-10-07T12:00:00Z"))
     ready, _ = research_forward.update_outcomes(write=True)
     assert ready == 0 or ready == 1

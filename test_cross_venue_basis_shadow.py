@@ -188,6 +188,32 @@ def test_basis_shadow_uses_mapped_spot_symbol_only_for_binance_crypto_candidates
     }) is None
 
 
+
+def test_optional_entry_context_and_cross_venue_basis_are_post_order_ack(monkeypatch):
+    import run_once
+    captured = {}
+    monkeypatch.setattr(run_once, "ENTRY_CONTEXT_TELEMETRY_ENABLED", True)
+    monkeypatch.setattr(run_once, "CROSS_VENUE_BASIS_SHADOW_ENABLED", True)
+    monkeypatch.setattr(run_once.research, "RESEARCH_ENABLED", True)
+    monkeypatch.setattr(run_once, "fetch_research_market_context", lambda *a, **k: captured.update(context_kwargs=k) or {"status": "ok", "captured_at_ms": 1000, "capture_completed_at_ms": 1001})
+    monkeypatch.setattr(run_once.research, "record_market_context", lambda row: captured.update(context=row) or True)
+    monkeypatch.setattr(run_once, "fetch_book_ticker", lambda *a, **k: {"bid": 99.9, "ask": 100.1, "observed_at_ms": 2000, "request_duration_ms": 1})
+    monkeypatch.setattr(run_once, "get_execution_quote", lambda *a, **k: {"status": "ok", "bid": 100.0, "ask": 100.2, "quote_observed_at_ms": 2001, "quote_source": "bookTicker"})
+    monkeypatch.setattr(run_once, "_cross_venue_basis_symbol", lambda signal: "BTCUSDT")
+    monkeypatch.setattr(run_once, "_append_execution_ledger", lambda *a, **k: None)
+    monkeypatch.setattr(run_once, "_record_entry_decision", lambda *a, **k: None)
+    monkeypatch.setattr(run_once, "_signal_decision_boundary_ts_ms", lambda signal: 900)
+    monkeypatch.setattr(run_once, "_effective_strategy_version", lambda: "test-2tp")
+    monkeypatch.setattr(run_once, "_display_symbol", lambda symbol: symbol)
+    signal = {"symbol": "BTC-USDT", "event_id": "EVT_POST_ACK", "type": "LONG", "entry": 100.0, "market_snapshot": {"analysis_provider": "binance", "analysis_source": "binance_spot"}}
+    execution = {"status": "opened_protected", "order": {"order_id": "ACK1"}}
+    run_once._capture_post_order_ack_telemetry(signal, execution, scan_id="SCAN1", attempt_id="ATT1", selection_rank=1)
+    assert captured["context_kwargs"]["capture_phase"] == "POST_ORDER_ACK"
+    assert captured["context"]["capture_phase"] == "POST_ORDER_ACK"
+    assert captured["context"]["feature_time_semantics"] == "POST_ORDER_ACK_NOT_PRE_ENTRY"
+    assert signal["cross_venue_basis"]["capture_phase"] == "POST_ORDER_ACK"
+    assert execution["cross_venue_basis"]["capture_phase"] == "POST_ORDER_ACK"
+
 def test_cross_venue_basis_shadow_collection_is_disabled_by_default():
     # The optional Binance request must not add latency to ordinary execution
     # unless the operator explicitly enables the Shadow observation.

@@ -106,8 +106,8 @@ from event_engine import research, shadow
 
 log = logging.getLogger("zone_engine.research_forward")
 
-HORIZONS_MINUTES = (5, 15, 30, 60, 180, 360, 720, 1440)
-MFE_MAE_HORIZONS = (15, 30, 60, 180, 360, 720, 1440)
+HORIZONS_MINUTES = (5, 15, 30, 60, 180, 360, 720, 1440, 2880, 4320)
+MFE_MAE_HORIZONS = (15, 30, 60, 180, 360, 720, 1440, 2880, 4320)
 FAVORABLE_THRESHOLDS = (3, 5, 6, 7, 10)
 ADVERSE_THRESHOLDS = (3, 5, 7, 10)
 
@@ -118,12 +118,13 @@ OBS_SIGNATURE_BYTES = 64 * 1024
 PENDING_META_SCHEMA_VERSION = 2
 PENDING_REPLAY_FIELDS = (
     "observation_id", "event_id", "scan_id", "event_type", "symbol",
-    "direction", "provider", "source", "observation_ts", "source_event_ts", "reference_price",
+    "direction", "provider", "source", "observation_ts", "source_event_ts",
+    "reference_price", "decision_boundary_kind",
 )
 
 
 def _pending_meta_from_observation(obs: dict[str, Any], *, offset: int) -> dict[str, Any]:
-    """Store the minimal observation payload needed to finish a 24h outcome.
+    """Store the minimal observation payload needed to finish a 72h outcome.
 
     The full raw observation remains in the journal/snapshot archive; this compact
     state copy lets retention move old pending rows out of the working JSONL
@@ -143,7 +144,7 @@ def _pending_meta_from_observation(obs: dict[str, Any], *, offset: int) -> dict[
 def _pending_meta_is_replayable(meta: dict[str, Any]) -> bool:
     # source_event_ts was added for temporal-integrity validation but remains optional
     # for legacy pending rows so old clean state can still be replayed after upgrade.
-    required = [field for field in PENDING_REPLAY_FIELDS if field not in {"event_id", "source_event_ts"}]
+    required = [field for field in PENDING_REPLAY_FIELDS if field not in {"event_id", "source_event_ts", "decision_boundary_kind"}]
     return all(meta.get(field) not in (None, "") for field in required)
 
 
@@ -284,25 +285,96 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _load_bars(*, symbols: set[str] | None = None) -> dict[str, pd.DataFrame]:
-    """Load current market bars and verified retention-pruned deltas only.
+def _load_bars(
+    *, symbols: set[str] | None = None,
+    observations: list[dict[str, Any]] | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Load live bars first and consult pruned deltas only for incomplete 72h paths.
 
-    A clean source checkout deliberately contains no historical recovery seeds.
-    Older rows retained by the normal retention pipeline remain available from
-    data/retention_archive; the live JSONL wins when timestamps overlap.
+    ``observations=None`` preserves the eager archive-loading behavior for explicit
+    diagnostic callers/tests. The production matured-outcome path passes its
+    observations, allowing complete live histories to avoid opening any gzip
+    retention deltas. When a path is incomplete, only rows for the affected
+    symbols are materialized from those archives; current JSONL rows win overlaps.
     """
     bar_path = Path(research.MARKET_BARS_5M_PATH)
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     source_priority = 0
+    live_source_priority = 1_000_000
 
-    def add_row(row: dict[str, Any], priority: int) -> None:
+    def add_row(row: dict[str, Any], priority: int, *, only_symbols: set[str] | None = None) -> None:
         symbol = str(row.get("symbol", "")).upper()
         provider = str(row.get("provider", "")).lower()
-        if not symbol or (symbols is not None and symbol not in symbols):
+        allowed = only_symbols if only_symbols is not None else symbols
+        if not symbol or (allowed is not None and symbol not in allowed):
             return
         row_copy = dict(row)
         row_copy["_archive_source_priority"] = priority
         grouped[(symbol, provider)].append(row_copy)
+
+    # Live JSONL is the fast path and has highest precedence.
+    if bar_path.exists():
+        with bar_path.open("r", encoding="utf-8") as handle:
+            for line_no, line in enumerate(handle, 1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    log.error("[RESEARCH_JOURNAL_CORRUPT] path=%s line=%d reason=invalid_json", bar_path, line_no)
+                    continue
+                if isinstance(row, dict):
+                    add_row(row, live_source_priority)
+
+    archive_symbols: set[str] | None
+    if observations is None:
+        archive_symbols = set(symbols) if symbols is not None else None
+    else:
+        interval_ns = 5 * 60 * 1_000_000_000
+        live_opens: dict[tuple[str, str], set[int]] = {}
+        for key, items in grouped.items():
+            values: set[int] = set()
+            for row in items:
+                stamp = _timestamp_series_to_utc(pd.Series([row.get("timestamp")])).iloc[0]
+                if not pd.isna(stamp):
+                    values.add(int(stamp.value))
+            live_opens[key] = values
+
+        archive_symbols = set()
+        for observation in observations:
+            symbol = str(observation.get("symbol", "")).upper()
+            provider = str(observation.get("provider", "")).lower()
+            obs_ts = research._parse_timestamp(observation.get("observation_ts"))
+            if not symbol or obs_ts is None:
+                continue
+            first_ns, last_ns, expected_count = _expected_path_grid(
+                int(obs_ts.value), int((obs_ts + pd.Timedelta(hours=72)).value),
+                observation.get("decision_boundary_kind"),
+            )
+            expected = set(range(first_ns, last_ns + 1, interval_ns)) if expected_count > 0 else set()
+            if not expected or len(expected) != expected_count:
+                archive_symbols.add(symbol)
+                continue
+            if provider:
+                provider_keys = [(symbol, provider)]
+            else:
+                provider_keys = [key for key in grouped if key[0] == symbol]
+            # With no provider-labelled live rows, archives may still contain the
+            # only valid provider series, so request the symbol rather than infer flat coverage.
+            if not provider_keys:
+                archive_symbols.add(symbol)
+                continue
+            complete_live_path = any(
+                expected.issubset(live_opens.get(key, set())) for key in provider_keys
+            )
+            if not complete_live_path:
+                archive_symbols.add(symbol)
+
+    retention_root = bar_path.parent / "retention_archive"
+    delta_files = sorted(
+        path for path in retention_root.rglob("*.gz")
+        if path.name.startswith(bar_path.name + ".pruned")
+    ) if retention_root.exists() and archive_symbols != set() else []
 
     def read_pruned_delta(path: Path, priority: int) -> int:
         count = 0
@@ -317,41 +389,28 @@ def _load_bars(*, symbols: set[str] | None = None) -> dict[str, pd.DataFrame]:
                         log.error("[RESEARCH_ARCHIVE_CORRUPT] path=%s line=%d reason=invalid_json", path, line_no)
                         continue
                     if isinstance(row, dict) and row.get("record_type") in (None, "", "MARKET_BAR"):
-                        add_row(row, priority)
-                        count += 1
+                        row_symbol = str(row.get("symbol", "")).upper()
+                        if archive_symbols is None or row_symbol in archive_symbols:
+                            if row_symbol and (symbols is None or row_symbol in symbols):
+                                add_row(row, priority, only_symbols=archive_symbols)
+                                count += 1
         except (OSError, EOFError, gzip.BadGzipFile) as exc:
             log.error("[RESEARCH_ARCHIVE_UNREADABLE] path=%s error=%s", path, exc)
         return count
 
-    retention_root = bar_path.parent / "retention_archive"
-    delta_files = sorted(
-        path for path in retention_root.rglob("*.gz")
-        if path.name.startswith(bar_path.name + ".pruned")
-    ) if retention_root.exists() else []
+    archive_rows_loaded = 0
     for archive in delta_files:
         source_priority += 1
-        read_pruned_delta(archive, source_priority)
-
-    # Current working rows have the highest priority to retain provider corrections.
-    source_priority += 1
-    if bar_path.exists():
-        with bar_path.open("r", encoding="utf-8") as handle:
-            for line_no, line in enumerate(handle, 1):
-                if not line.strip():
-                    continue
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    log.error("[RESEARCH_JOURNAL_CORRUPT] path=%s line=%d reason=invalid_json", bar_path, line_no)
-                    continue
-                if isinstance(row, dict):
-                    add_row(row, source_priority)
+        archive_rows_loaded += read_pruned_delta(archive, source_priority)
 
     if delta_files:
         log.info(
-            "[RESEARCH_BARS_ARCHIVE_LOAD] seed_files=0 pruned_delta_files=%d candidate_symbols=%d rows_loaded=%d",
-            len(delta_files), len(grouped), sum(len(items) for items in grouped.values()),
+            "[RESEARCH_BARS_ARCHIVE_LOAD] pruned_delta_files=%d archive_symbols=%d rows_loaded=%d mode=%s",
+            len(delta_files), len(archive_symbols or ()), archive_rows_loaded,
+            "eager_diagnostic" if observations is None else "missing_72h_live_history_only",
         )
+    elif observations is not None:
+        log.info("[RESEARCH_BARS_ARCHIVE_LOAD] pruned_delta_files=0 archive_symbols=0 reason=live_72h_paths_complete")
 
     out: dict[str, pd.DataFrame] = {}
     for (symbol, provider), items in grouped.items():
@@ -369,7 +428,6 @@ def _load_bars(*, symbols: set[str] | None = None) -> dict[str, pd.DataFrame]:
         )
         df = df.drop(columns=["_archive_source_priority"], errors="ignore").reset_index(drop=True)
         out[f"{symbol}|{provider}"] = df
-    # Preserve the documented SYMBOL alias only when provider selection is unambiguous.
     providers_by_symbol: dict[str, list[str]] = defaultdict(list)
     for key in out:
         symbol, _, provider = key.partition("|")
@@ -402,7 +460,11 @@ def _expected_path_grid(
     """Return (first expected open, last expected open, expected bar count)."""
     interval_ns = 5 * 60 * 1_000_000_000
     first_expected_ns = _first_expected_bar_open_ns(observation_ts_ns, decision_boundary_kind)
-    last_expected_ns = target_ts_ns - interval_ns
+    # Candle open grid is aligned to the interval, while exchange close times
+    # can be target boundary minus 1ms (e.g. 11:59:59.999Z). Floor the last
+    # eligible close boundary to its candle open instead of subtracting 5m
+    # from a possibly :59.999 timestamp.
+    last_expected_ns = ((target_ts_ns - interval_ns + 1_000_000) // interval_ns) * interval_ns
     if last_expected_ns < first_expected_ns:
         return first_expected_ns, last_expected_ns, 0
     count = int((last_expected_ns - first_expected_ns) // interval_ns) + 1
@@ -510,7 +572,8 @@ def _calculate_forward_outcome_indexed(
     index: _BarIndex,
     *,
     counterfactual_bars: pd.DataFrame | None = None,
-    require_complete_24h: bool = False,
+    require_complete_72h: bool = False,
+    require_complete_24h: bool = False,  # compatibility for direct legacy callers/tests
 ) -> dict[str, Any] | None:
     direction = str(observation.get("direction", "")).upper()
     symbol = str(observation.get("symbol", "")).upper()
@@ -557,8 +620,17 @@ def _calculate_forward_outcome_indexed(
     last_close_ns = int(index.close_ts_ns[future_end - 1])
     last_close_ts = pd.Timestamp(last_close_ns, tz="UTC")
     horizon_24_ns = obs_ns + int(24 * 60 * 60 * 1_000_000_000)
+    horizon_72_ns = obs_ns + int(72 * 60 * 60 * 1_000_000_000)
     gap_count_24h = None
-    if require_complete_24h:
+    gap_count_72h = None
+    if require_complete_72h:
+        if last_close_ns < horizon_72_ns:
+            return None
+        gap_count_72h = _path_gap_count_indexed(index, obs_ns, horizon_72_ns, observation.get("decision_boundary_kind"))
+        if gap_count_72h:
+            return None
+        gap_count_24h = _path_gap_count_indexed(index, obs_ns, horizon_24_ns, observation.get("decision_boundary_kind"))
+    elif require_complete_24h:
         if last_close_ns < horizon_24_ns:
             return None
         gap_count_24h = _path_gap_count_indexed(index, obs_ns, horizon_24_ns, observation.get("decision_boundary_kind"))
@@ -572,6 +644,8 @@ def _calculate_forward_outcome_indexed(
         "outcome_class": "SIGNAL_FORWARD_OUTCOME" if observation.get("event_type") == "SIGNAL_CREATED" else "HYPOTHETICAL_FORWARD_OUTCOME",
         "symbol": symbol, "direction": direction, "provider": observation.get("provider"), "source": observation.get("source"),
         "observation_ts": obs_ts.isoformat(),
+        "source_event_ts": observation.get("source_event_ts"),
+        "decision_boundary_kind": observation.get("decision_boundary_kind"),
         "reference_price": reference, "data_last_ts": last_close_ts.isoformat(),
         "bars_available_after_observation": int(future_end - future_start),
     }
@@ -616,6 +690,10 @@ def _calculate_forward_outcome_indexed(
         gap_count_24h if gap_count_24h is not None else _path_gap_count_indexed(index, obs_ns, horizon_24_ns, observation.get("decision_boundary_kind"))
     )
     result["forward_path_complete_24h"] = result["forward_gap_count_24h"] == 0 and last_close_ns >= horizon_24_ns
+    result["forward_gap_count_72h"] = (
+        gap_count_72h if gap_count_72h is not None else _path_gap_count_indexed(index, obs_ns, horizon_72_ns, observation.get("decision_boundary_kind"))
+    )
+    result["forward_path_complete_72h"] = result["forward_gap_count_72h"] == 0 and last_close_ns >= horizon_72_ns
     # Counterfactual experiments use only the persisted pre-entry snapshot plus
     # future market bars. They never modify production trade outcomes.
     try:
@@ -628,8 +706,7 @@ def _calculate_forward_outcome_indexed(
     except Exception as exc:
         result["counterfactual_experiments"] = {"schema_version": shadow.SHADOW_SCHEMA_VERSION, "status": "ERROR", "error": f"{type(exc).__name__}: {exc}"}
 
-    threshold_end = index.start_at_timestamp(horizon_24_ns)
-    threshold_end = min(threshold_end, index.n)
+    threshold_end = min(index.end_at_close(horizon_24_ns), index.n)
     for threshold in FAVORABLE_THRESHOLDS:
         target = reference * (1.0 + threshold / 100.0) if direction == "LONG" else reference * (1.0 - threshold / 100.0)
         arr = index.high if direction == "LONG" else index.low
@@ -747,6 +824,30 @@ def update_outcomes(*, write: bool = False) -> tuple[int, int]:
         str(k): dict(v) for k, v in (state.get(PENDING_OBSERVATIONS_STATE_KEY) or {}).items()
         if isinstance(v, dict) and k and _pending_meta_is_replayable(v)
     }
+    # Migrate observations finalized by the old 24h-only implementation. Their
+    # old outcome row contains enough observation metadata to resume even when
+    # retention has already compacted the original journal row. Do not keep such
+    # IDs terminally processed until a complete 72h result has been written.
+    if processed and research.RESEARCH_OUTCOMES_PATH.exists():
+        try:
+            with research.RESEARCH_OUTCOMES_PATH.open("r", encoding="utf-8") as outcome_handle:
+                for line in outcome_handle:
+                    try:
+                        prior = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(prior, dict):
+                        continue
+                    oid = str(prior.get("observation_id") or "")
+                    if (
+                        oid and oid in processed
+                        and prior.get("outcome_class") != "INVALID_RESEARCH_OBSERVATION"
+                        and prior.get("forward_path_complete_72h") is not True
+                    ):
+                        processed.discard(oid)
+                        pending.setdefault(oid, _pending_meta_from_observation(prior, offset=-1))
+        except OSError as exc:
+            log.warning("[RESEARCH_FORWARD_MIGRATION] unable to inspect prior outcomes: %s", exc)
     legacy_pending_present = any(
         isinstance(v, dict) and not _pending_meta_is_replayable(v)
         for v in (state.get(PENDING_OBSERVATIONS_STATE_KEY) or {}).values()
@@ -758,7 +859,8 @@ def update_outcomes(*, write: bool = False) -> tuple[int, int]:
     # Older state files stored only offsets. If such entries remain, ignore them
     # until the full journal rebuild reconstructs replayable metadata.
     if legacy_pending_present:
-        pending = {}
+        # A full rebuild can repair legacy offset-only entries, but keep valid
+        # pending metadata (including migrated 24h outcomes) for compacted rows.
         full_rebuild = True
         read_offset = 0
 
@@ -803,7 +905,7 @@ def update_outcomes(*, write: bool = False) -> tuple[int, int]:
                 obs_ts = research._parse_timestamp(obs.get("observation_ts"))
                 if obs_ts is None:
                     continue
-                age_ready = now >= obs_ts + pd.Timedelta(hours=24)
+                age_ready = now >= obs_ts + pd.Timedelta(hours=72)
                 if age_ready:
                     observations.append(obs)
                     candidate_meta[oid] = {"offset": int(line_offset), "observation_ts": obs_ts.isoformat()}
@@ -820,7 +922,7 @@ def update_outcomes(*, write: bool = False) -> tuple[int, int]:
         if obs_ts is None:
             stale_pending.append(oid)
             continue
-        if now < obs_ts + pd.Timedelta(hours=24):
+        if now < obs_ts + pd.Timedelta(hours=72):
             continue
         obs = _observation_from_pending_meta(meta, oid)
         if obs is None:
@@ -902,10 +1004,10 @@ def update_outcomes(*, write: bool = False) -> tuple[int, int]:
                             continue
                     except Exception:
                         continue
-                    if now < obs_ts + pd.Timedelta(hours=24):
+                    if now < obs_ts + pd.Timedelta(hours=72):
                         rebuilt_pending[oid] = _pending_meta_from_observation(obs, offset=int(line_offset))
         
-        # Keep already-matured candidates out of pending; they'll be completed below.
+        # Keep already-72h-matured candidates out of pending; they'll be completed below.
         for obs in observations:
             oid = str(obs.get("observation_id", ""))
             rebuilt_pending.pop(oid, None)
@@ -931,7 +1033,7 @@ def update_outcomes(*, write: bool = False) -> tuple[int, int]:
         return 0, total_observations
 
     bars_started = time.perf_counter()
-    bars_by_symbol = _load_bars(symbols=candidate_symbols)
+    bars_by_symbol = _load_bars(symbols=candidate_symbols, observations=observations)
     log.info("[RESEARCH_FORWARD_BARS] symbols=%d groups=%d seconds=%.3f", len(candidate_symbols), len(bars_by_symbol), time.perf_counter() - bars_started)
     if not bars_by_symbol and not terminal_invalid:
         # No bars means no outcome can be calculated yet. Keep every candidate replayable
@@ -1004,15 +1106,14 @@ def update_outcomes(*, write: bool = False) -> tuple[int, int]:
             continue
         outcome = _calculate_forward_outcome_indexed(
             obs, index, counterfactual_bars=counterfactual_bars_by_index_id.get(id(index)),
-            require_complete_24h=True,
+            require_complete_72h=True,
         )
         oid = str(obs.get("observation_id", ""))
         invalid_observation = isinstance(outcome, dict) and outcome.get("outcome_class") == "INVALID_RESEARCH_OBSERVATION"
-        if outcome is None or (not invalid_observation and not bool(outcome.get("forward_path_complete_24h"))):
+        if outcome is None or (not invalid_observation and not bool(outcome.get("forward_path_complete_72h"))):
             if oid:
-                # Incomplete but otherwise valid observations stay replayable across
-                # incremental runs and retention compaction. Candidate metadata for a
-                # newly matured row contains only an offset, so upgrade it here.
+                # Keep the observation replayable until its full 72h path is complete.
+                # The final outcome contains both intermediate 24h and 48h fields.
                 meta = pending_now.get(oid) or candidate_meta.get(oid) or {}
                 pending_now[oid] = _pending_meta_from_observation(obs, offset=int(meta.get("offset", 0)))
             continue
@@ -1082,7 +1183,7 @@ class _NullContext:
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s | %(message)s")
-    parser = argparse.ArgumentParser(description="Update 24h forward outcomes for Zone Engine shadow observations")
+    parser = argparse.ArgumentParser(description="Update 72h forward outcomes for Zone Engine shadow observations")
     parser.add_argument("--write", action="store_true", help="Persist matured forward outcomes")
     args = parser.parse_args()
     ready, total = update_outcomes(write=args.write)

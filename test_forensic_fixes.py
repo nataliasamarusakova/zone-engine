@@ -473,7 +473,7 @@ def test_zone_forensics_and_be_retry_keep_the_state_they_report():
     preflight_start = run_source.index("private_ready = _private_layer_ready()")
     strict_load = run_source.index("_load_active_trades_file(fresh_runtime_start=fresh_runtime_start)", preflight_start)
     position_mode_check = run_source.index("mode = get_position_mode(", strict_load)
-    reconciliation_call = run_source.index("reconciliation_ok = reconcile_all_open_positions()", position_mode_check)
+    reconciliation_call = run_source.index("reconciliation_ok = reconcile_all_open_positions(", position_mode_check)
     trust_mark = run_source.index("private_checkpoint_state_trusted = True", reconciliation_call)
     assert strict_load < position_mode_check < reconciliation_call < trust_mark
     assert "BLOCKED_PRIVATE_PREFLIGHT" in run_source

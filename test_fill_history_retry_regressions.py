@@ -14,7 +14,7 @@ def test_get_fill_orders_retries_109500_once_then_uses_confirmed_fill(monkeypatc
         {"code": 109500, "msg": "internal RPC timeout"},
         {
             "code": 0,
-            "data": [{
+            "data": {"fill_orders": [{
                 "tradeId": "T-109500-1",
                 "orderId": "O-109500-1",
                 "symbol": "AAA-USDT",
@@ -24,7 +24,7 @@ def test_get_fill_orders_retries_109500_once_then_uses_confirmed_fill(monkeypatc
                 "realizedPnl": "1.75",
                 "fee": "-0.02",
                 "time": 1767225500000,
-            }],
+            }]},
         },
     ]
 
@@ -41,8 +41,12 @@ def test_get_fill_orders_retries_109500_once_then_uses_confirmed_fill(monkeypatc
     assert sleeps == [pytest.approx(1.0)]
     assert calls[0][0] == calls[1][0]
     assert calls[0][1] == calls[1][1]
-    assert calls[0][0][2]["tradingUnit"] == "COIN"
+    assert calls[0][0][1] == bingx.FILL_HISTORY_PATH
+    assert calls[0][0][2]["symbol"] == "AAA-USDT"
+    assert calls[0][0][2]["pageIndex"] == 1
+    assert calls[0][0][2]["pageSize"] == 1000
     assert calls[0][0][2]["orderId"] == "O-109500-1"
+    assert "currency" not in calls[0][0][2]
     assert len(fills) == 1
     assert fills[0]["trade_id"] == "T-109500-1"
     assert fills[0]["qty"] == pytest.approx(0.4)

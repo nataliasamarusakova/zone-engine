@@ -384,7 +384,7 @@ def test_mfe_plus_two_snapshot_is_explicitly_shadow_only():
     assert exp["locked_profit_levels_pct"] == [-1.0, 0.0, 0.5]
     assert exp["standalone_management_only"] is True
     assert exp["production_gate_applied"] is False
-    assert snap["experiment_version"] == "counterfactual-v3"
+    assert snap["experiment_version"] == "counterfactual-v4-2tp"
     assert "CF_PENETRATION_PRIORITY" in snap["experiments"]
     assert snap["applied"] is False
 

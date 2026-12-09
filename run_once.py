@@ -30,6 +30,7 @@ from event_engine.bingx import (
     fetch_klines as fetch_bingx_klines,
     get_contract,
     get_positions,
+    get_all_open_orders,
     get_order,
     get_order_by_identity,
     get_position_mode,
@@ -49,7 +50,7 @@ from event_engine.bingx import (
     open_market,
     wait_for_position_fill_directional,
 )
-from event_engine.signals import STRATEGY_VERSION, SWING_LEN, MIN_BARS as SIGNALS_MIN_BARS, TP1_PCT, TP2_PCT, TP3_PCT, TP1_FRACTION, TP2_FRACTION, TP3_FRACTION, generate_zone_signals, score_zone_signal, add_3h_zone_confluence, _nearest_opposing_level, _signal_forensics
+from event_engine.signals import STRATEGY_VERSION, SWING_LEN, MIN_BARS as SIGNALS_MIN_BARS, TP1_PCT, TP2_PCT, TP1_FRACTION, TP2_FRACTION, generate_zone_signals, score_zone_signal, add_3h_zone_confluence, _nearest_opposing_level, _signal_forensics
 from event_engine.version import ENGINE_VERSION
 from event_engine.state_validation import validate_active_trade_record
 from event_engine.fundamental_assets import FUNDAMENTAL_ASSET_SYMBOLS
@@ -788,6 +789,7 @@ def _emergency_trade_close_record(
     return {
         "record_type": "TRADE_CLOSE", "event_id": signal.get("event_id"),
         "attempt_id": signal.get("attempt_id") or execution.get("attempt_id"),
+        "position_id": signal.get("position_id") or execution.get("position_id") or signal.get("event_id"),
         "symbol": signal.get("symbol"), "direction": direction,
         "closed_ts": max(execution_times) if execution_times else None,
         "execution_close_ts": max(execution_times) if execution_times else None,
@@ -882,10 +884,10 @@ def _zone_visit_key(zone: dict[str, Any], kind: str) -> str:
         return f"{kind.upper()}:{zone_id}"
     origin_ts_ms = int(zone.get("origin_ts_ms", -1) or -1)
     if origin_ts_ms > 0:
-        return f"{kind.upper()}:ORIGIN:{origin_ts_ms}:{float(zone.get('top', 0.0)):.12f}:{float(zone.get('btm', 0.0)):.12f}"
+        return f"{kind.upper()}:ORIGIN:{origin_ts_ms}"
     # Backward-compatible fallback for pre-fix in-memory callers only. Newly
     # generated zones always carry origin_ts_ms/zone_id.
-    return f"{kind.upper()}:{int(zone.get('start', -1))}:{float(zone.get('top', 0.0)):.12f}:{float(zone.get('btm', 0.0)):.12f}"
+    return f"{kind.upper()}:START:{int(zone.get('start', -1))}"
 
 
 def _load_zone_visit_state() -> dict[str, Any]:
@@ -965,7 +967,7 @@ def _make_5m_event_id(symbol: str, direction: str, trigger_ts_ms: int, zone: dic
         zone_component = zone_id
     else:
         origin_ts_ms = int(zone.get("origin_ts_ms", -1) or -1)
-        zone_component = f"ORIGIN:{origin_ts_ms}:{float(zone.get('top', 0.0)):.12f}:{float(zone.get('btm', 0.0)):.12f}"
+        zone_component = f"ORIGIN:{origin_ts_ms}" if origin_ts_ms > 0 else f"START:{int(zone.get('start', -1))}"
     raw = (
         f"ZONE5M:{symbol.upper()}:{direction.upper()}:{int(trigger_ts_ms)}:"
         f"{zone_component}"
@@ -1099,7 +1101,6 @@ def _build_5m_zone_signal(
 
     tp1 = entry * (1.0 + TP1_PCT / 100.0) if direction == "LONG" else entry * (1.0 - TP1_PCT / 100.0)
     tp2 = entry * (1.0 + TP2_PCT / 100.0) if direction == "LONG" else entry * (1.0 - TP2_PCT / 100.0)
-    tp3 = entry * (1.0 + TP3_PCT / 100.0) if direction == "LONG" else entry * (1.0 - TP3_PCT / 100.0)
     trigger_ts_ms = int(ts.timestamp() * 1000)
     zone_copy = {**zone, "kind": "DEMAND" if direction == "LONG" else "SUPPLY"}
     prev_ts = _coerce_utc_timestamp(prev_bar.get("timestamp")) if prev_bar is not None and hasattr(prev_bar, "get") else None
@@ -1177,13 +1178,11 @@ def _build_5m_zone_signal(
         "sl": stop,
         "tp1": tp1,
         "tp2": tp2,
-        "tp3": tp3,
         "risk_pct": fixed_stop_pct,
         "risk_abs": risk,
         "atr": atr_1h,
         "tp1_rr": TP1_PCT / fixed_stop_pct,
         "tp2_rr": TP2_PCT / fixed_stop_pct,
-        "tp3_rr": TP3_PCT / fixed_stop_pct,
         "strategy": "Demand/Supply Zone First",
         "strategy_version": _effective_strategy_version(),
         "entry_bar": entry_bar,
@@ -1212,10 +1211,8 @@ def _build_5m_zone_signal(
             "obstacle_price": float(obstacle["price"]) if obstacle else None,
             "tp1_pct": TP1_PCT,
             "tp2_pct": TP2_PCT,
-            "tp3_pct": TP3_PCT,
             "tp1_close_fraction": TP1_FRACTION,
             "tp2_close_fraction": TP2_FRACTION,
-            "tp3_close_fraction": TP3_FRACTION,
             "be_rule": "after_tp1_filled",
         },
         "risk_model": {
@@ -1311,7 +1308,98 @@ def _process_5m_zone_visits(
             "decision": None,
         })
     symbol_state.setdefault("version", ZONE_VISIT_STATE_VERSION)
-    symbol_state.setdefault("zones", {})
+    symbol_state["zones"] = dict(symbol_state.get("zones") or {})
+
+    # Migrate legacy geometry-derived keys to stable identity keys. This keeps
+    # previously LOCKED visits locked when ATR/zone bounds move at an hourly
+    # boundary instead of silently creating a second visit.
+    zone_state_map = symbol_state.get("zones")
+    ambiguous_legacy_zone_keys: set[str] = set()
+    active_zone_keys_for_migration = {
+        _zone_visit_key(zone_row, kind)
+        for kind, zone_rows in (("DEMAND", demand), ("SUPPLY", supply))
+        for zone_row in zone_rows
+    }
+    if isinstance(zone_state_map, dict):
+        for kind, zone_rows in (("DEMAND", demand), ("SUPPLY", supply)):
+            for zone_row in zone_rows:
+                try:
+                    legacy_key = (
+                        f"{kind}:{int(zone_row.get('start', -1))}:"
+                        f"{float(zone_row.get('top', 0.0)):.12f}:"
+                        f"{float(zone_row.get('btm', 0.0)):.12f}"
+                    )
+                except (TypeError, ValueError):
+                    continue
+                stable_key = _zone_visit_key(zone_row, kind)
+                if legacy_key == stable_key or legacy_key not in zone_state_map:
+                    continue
+                legacy_state = zone_state_map.pop(legacy_key)
+                if isinstance(legacy_state, dict):
+                    legacy_state = dict(legacy_state)
+                if stable_key not in zone_state_map:
+                    zone_state_map[stable_key] = legacy_state
+                elif isinstance(legacy_state, dict) and isinstance(zone_state_map.get(stable_key), dict):
+                    current_state = zone_state_map[stable_key]
+                    if str(legacy_state.get("state", "")).upper() == "LOCKED":
+                        current_state["state"] = "LOCKED"
+                    current_state["touch_count"] = max(
+                        int(current_state.get("touch_count", 0) or 0),
+                        int(legacy_state.get("touch_count", 0) or 0),
+                    )
+                    old_last = _coerce_utc_timestamp(legacy_state.get("last_touch_ts"))
+                    new_last = _coerce_utc_timestamp(current_state.get("last_touch_ts"))
+                    if old_last is not None and (new_last is None or old_last > new_last):
+                        for field in ("visit_id", "first_touch_ts", "last_touch_ts", "trigger_event_id", "pending_signal"):
+                            if field in legacy_state:
+                                current_state[field] = legacy_state[field]
+                log.info("[ZONE_STATE_KEY_MIGRATED] symbol=%s old=%s new=%s", symbol, legacy_key, stable_key)
+
+        # Older signal-generated keys were themselves hashes containing the
+        # old ATR-derived bounds (DEMAND:ZID_<hash>). Those hashes are not
+        # reversible. If exactly one active zone and exactly one unmatched
+        # legacy key exist for a side, preserve that state conservatively;
+        # otherwise do not guess across multiple same-side zones.
+        for kind, zone_rows in (("DEMAND", demand), ("SUPPLY", supply)):
+            unmatched_zones = [
+                zone_row for zone_row in zone_rows
+                if _zone_visit_key(zone_row, kind) not in zone_state_map
+            ]
+            def _is_legacy_geometry_key(key: Any) -> bool:
+                parts = str(key).split(":")
+                if len(parts) != 4 or parts[0] != kind:
+                    return False
+                try:
+                    int(parts[1]); float(parts[2]); float(parts[3])
+                    return True
+                except (TypeError, ValueError):
+                    return False
+
+            legacy_candidates = [
+                (key, value) for key, value in zone_state_map.items()
+                if key not in active_zone_keys_for_migration
+                and (
+                    str(key).startswith(f"{kind}:ZID_")
+                    or _is_legacy_geometry_key(key)
+                )
+                and isinstance(value, dict)
+            ]
+            if len(unmatched_zones) == 1 and len(legacy_candidates) == 1:
+                old_key, old_state = legacy_candidates[0]
+                old_state = dict(old_state)
+                new_key = _zone_visit_key(unmatched_zones[0], kind)
+                zone_state_map[new_key] = old_state
+                zone_state_map.pop(old_key, None)
+                log.warning(
+                    "[ZONE_STATE_HASH_MIGRATED_SINGLE_CANDIDATE] symbol=%s side=%s old=%s new=%s state=%s",
+                    symbol, kind, old_key, new_key, old_state.get("state"),
+                )
+            elif legacy_candidates and unmatched_zones:
+                ambiguous_legacy_zone_keys.update(str(key) for key, _value in legacy_candidates)
+                log.error(
+                    "[ZONE_STATE_HASH_MIGRATION_AMBIGUOUS] symbol=%s side=%s legacy_keys=%d active_zones=%d; retaining legacy state without guessing",
+                    symbol, kind, len(legacy_candidates), len(unmatched_zones),
+                )
 
     def _set_decision(status: str, *, zone_key: str | None = None, direction: str | None = None,
                       reason: str | None = None, timestamp: str | None = None) -> None:
@@ -1443,7 +1531,10 @@ def _process_5m_zone_visits(
 
     # Drop stale state entries for zones that no longer exist; a broken 1H zone
     # cannot be resurrected by an old 5m visit.
-    symbol_state["zones"] = {k: v for k, v in symbol_state["zones"].items() if k in active_zone_map and isinstance(v, dict)}
+    symbol_state["zones"] = {
+        k: v for k, v in symbol_state["zones"].items()
+        if (k in active_zone_map or k in ambiguous_legacy_zone_keys) and isinstance(v, dict)
+    }
     last_processed_raw = symbol_state.get("last_processed_5m_ts")
     last_processed = _coerce_utc_timestamp(last_processed_raw) if last_processed_raw else None
     if last_processed is not None:
@@ -1897,14 +1988,16 @@ def _signal_matches_latest_bar(signal: dict[str, Any], latest_closed_idx: int, l
         return False, "invalid_signal_time"
     return True, "ok"
 
-def _update_active_trades_with_snapshot() -> None:
-    """Reduce per-position HTTP reads without weakening the later live checks.
+def _update_active_trades_with_snapshot(*, lightweight: bool = False) -> dict[str, Any] | None:
+    """Use a bulk position snapshot; keep pre-scan analytics off the MARKET path.
 
-    The bulk positions response is used only for each trade's first state read.
-    TP-fill reconciliation and the final per-trade position read remain fresh
-    targeted exchange queries inside the tracker. If bulk retrieval fails, keep
-    the original per-symbol behavior.
+    The lightweight pre-scan still reads TP order status and can activate TP1->BE,
+    but defers full Contract/MARK_PRICE MFE/MAE candles and fill-history enrichment
+    to final_tracker. A fresh account-wide open-orders snapshot is then handed to
+    reconciliation for its initial read-only protection inspection. Mutations and
+    ambiguous states still force targeted fresh reads.
     """
+    snapshot: list[dict[str, Any]] | None = None
     try:
         snapshot = get_positions(
             timeout_sec=float(os.environ.get("TRACKER_POSITION_SNAPSHOT_TIMEOUT_SEC", "5")),
@@ -1914,24 +2007,38 @@ def _update_active_trades_with_snapshot() -> None:
             raise RuntimeError("bulk positions response has an invalid shape")
     except Exception as exc:
         log.warning("[TRACKER_POSITION_SNAPSHOT] bulk fetch failed; using per-symbol queries: %s", exc)
-        update_active_trades()
-        return
 
-    # A few test/integration wrappers replace the tracker with a zero-argument
-    # callable. Detect that signature explicitly rather than catching TypeError
-    # around the call, which could otherwise hide a genuine tracker failure.
     try:
-        parameters = inspect.signature(update_active_trades).parameters.values()
-        supports_snapshot = any(
-            parameter.name == "position_snapshot" or parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in parameters
-        )
+        parameters = inspect.signature(update_active_trades).parameters
     except (TypeError, ValueError):
-        supports_snapshot = True
-    if supports_snapshot:
-        update_active_trades(position_snapshot=snapshot)
-    else:
-        update_active_trades()
+        parameters = {}
+    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+    kwargs: dict[str, Any] = {}
+    if ("position_snapshot" in parameters or accepts_kwargs) and snapshot is not None:
+        kwargs["position_snapshot"] = snapshot
+    if lightweight:
+        if "capture_metrics" in parameters or accepts_kwargs:
+            kwargs["capture_metrics"] = False
+        if "enrich_fill_history" in parameters or accepts_kwargs:
+            kwargs["enrich_fill_history"] = False
+    # Do not catch exceptions from the tracker itself: a genuine state failure
+    # must propagate to the caller's fail-closed execution guard.
+    update_active_trades(**kwargs)
+
+    if not lightweight:
+        return None
+
+    try:
+        orders = get_all_open_orders(
+            timeout_sec=float(os.environ.get("TRACKER_OPEN_ORDERS_SNAPSHOT_TIMEOUT_SEC", "5")),
+            retryable=False,
+        )
+        if not isinstance(orders, list) or any(not isinstance(row, dict) for row in orders):
+            raise RuntimeError("account-wide openOrders snapshot has an invalid shape")
+        return {"orders": orders, "captured_at_ms": int(time.time() * 1000)}
+    except Exception as exc:
+        log.warning("[TRACKER_OPEN_ORDERS_SNAPSHOT] bulk fetch failed; reconciliation will use targeted reads: %s", exc)
+        return None
 
 
 def _blocked_private_execution_result() -> dict[str, str]:
@@ -2018,6 +2125,7 @@ def _build_cross_venue_basis_shadow(
     bingx_quote: dict[str, Any] | None,
     *,
     max_observation_skew_ms: int = CROSS_VENUE_BASIS_MAX_OBSERVATION_SKEW_MS,
+    capture_phase: str = "PRE_MARKET",
 ) -> dict[str, Any]:
     """Build a directional, local-observation-window basis annotation.
 
@@ -2038,6 +2146,7 @@ def _build_cross_venue_basis_shadow(
         "score_changed": False,
         "selection_order_changed": False,
         "max_observation_skew_ms": int(max_observation_skew_ms),
+        "capture_phase": str(capture_phase).upper(),
     }
     if side not in {"LONG", "SHORT"}:
         return {**base, "status": "INVALID_DIRECTION"}
@@ -2105,6 +2214,103 @@ def _build_cross_venue_basis_shadow(
         return {**result, "status": "UNSYNCHRONIZED", "basis_usable": False, "basis_pct": None, "basis_pct_candidate": basis_pct}
     return {**result, "status": "PRESENT", "basis_usable": True}
 
+def _capture_post_order_ack_telemetry(
+    signal: dict[str, Any], execution: dict[str, Any], *,
+    scan_id: str, attempt_id: str, selection_rank: int,
+) -> None:
+    """Collect optional venue context only after execute_new_position has returned.
+
+    The unconditional pre-entry feature snapshot remains local-only and is written
+    inside execute_new_position before the final freshness check. These network
+    enrichments therefore cannot delay the MARKET POST.
+    """
+    symbol = str(signal.get("symbol") or "")
+    event_id = str(signal.get("event_id") or "")
+    order = execution.get("order") if isinstance(execution.get("order"), dict) else {}
+    order_ack = bool(order.get("order_id") or order.get("client_order_id"))
+    capture_phase = "POST_ORDER_ACK" if order_ack else "POST_EXECUTION_NO_ACK"
+
+    if ENTRY_CONTEXT_TELEMETRY_ENABLED and research.RESEARCH_ENABLED:
+        try:
+            boundary_ms = _signal_decision_boundary_ts_ms(signal)
+            ctx = fetch_research_market_context(
+                symbol, depth_limit=ENTRY_CONTEXT_DEPTH_LEVELS, trades_limit=ENTRY_CONTEXT_TRADES_LIMIT,
+                timeout_sec=min(0.5, ENTRY_CONTEXT_HTTP_TIMEOUT_SEC), capture_phase=capture_phase,
+            )
+            capture_now_ms = int(time.time() * 1000)
+            boundary_iso = pd.Timestamp(boundary_ms, unit="ms", tz="UTC").isoformat() if boundary_ms else None
+            ctx.update({
+                "scan_id": scan_id, "event_id": event_id, "attempt_id": attempt_id,
+                "symbol": symbol, "provider": "bingx",
+                "analysis_provider": str(((signal.get("market_snapshot") or {}).get("analysis_provider") or "binance")),
+                "analysis_source": str(((signal.get("market_snapshot") or {}).get("analysis_source") or "")) or None,
+                "context_provider": "bingx", "context_source": "bingx_swap_public",
+                "source": "post_order_ack_entry_context" if order_ack else "post_execution_no_ack_entry_context",
+                "strategy_version": signal.get("strategy_version", _effective_strategy_version()),
+                "engine_version": ENGINE_VERSION, "code_commit_sha": CODE_COMMIT_SHA,
+                "decision_boundary_ts": boundary_iso,
+                "capture_phase": capture_phase,
+                "feature_time_semantics": "POST_ORDER_ACK_NOT_PRE_ENTRY" if order_ack else "POST_EXECUTION_NO_ACK_NOT_PRE_ENTRY",
+                "post_execution_capture_ts": pd.Timestamp(capture_now_ms, unit="ms", tz="UTC").isoformat(),
+                "order_id": order.get("order_id"),
+                "order_acknowledged": order_ack,
+            })
+            ctx["persisted"] = bool(research.record_market_context(ctx))
+            signal["post_order_ack_market_context"] = ctx
+            execution["post_order_ack_market_context"] = ctx
+            _record_entry_decision(
+                scan_id, signal, "POST_ORDER_ACK_CONTEXT" if order_ack else "POST_EXECUTION_CONTEXT",
+                "captured" if ctx.get("persisted") else "captured_not_persisted",
+                selection_rank=selection_rank, attempt_id=attempt_id,
+                execution_status="CONTEXT_CAPTURED" if ctx.get("persisted") else "CONTEXT_NOT_PERSISTED", terminal=False,
+            )
+        except Exception as exc:
+            log.warning("[ENTRY_CONTEXT_POST_ACK] %s | optional collection failed: %s", _display_symbol(symbol), exc)
+            signal["post_order_ack_market_context"] = {
+                "status": "error", "capture_phase": capture_phase,
+                "feature_time_semantics": "POST_ORDER_ACK_CONTEXT_CAPTURE_FAILED",
+                "error_type": type(exc).__name__, "persisted": False,
+            }
+
+    basis_symbol = _cross_venue_basis_symbol(signal)
+    if CROSS_VENUE_BASIS_SHADOW_ENABLED and basis_symbol and order_ack:
+        try:
+            # Both quotes are fetched after the protected execution routine returns.
+            # Each request is bounded; failure only suppresses this shadow record.
+            bingx_quote = get_execution_quote(
+                symbol, min_interval_sec=0.0, reference_price=signal.get("entry"), timeout_sec=0.5,
+            )
+            binance_quote = fetch_book_ticker(
+                basis_symbol, timeout=CROSS_VENUE_BASIS_BINANCE_TIMEOUT_SEC, retryable=False,
+            )
+            basis = _build_cross_venue_basis_shadow(
+                str(signal.get("type") or ""), binance_quote, bingx_quote, capture_phase="POST_ORDER_ACK",
+            )
+            basis["binance_symbol"] = basis_symbol
+            basis["order_id"] = order.get("order_id")
+        except Exception as exc:
+            basis = {
+                "status": "COLLECTION_ERROR", "capture_phase": "POST_ORDER_ACK",
+                "shadow_only": True, "production_gate_applied": False,
+                "error_type": type(exc).__name__, "binance_symbol": basis_symbol,
+            }
+    else:
+        basis = {
+            "status": "DISABLED" if not CROSS_VENUE_BASIS_SHADOW_ENABLED else ("NOT_APPLICABLE" if not basis_symbol else "NO_ORDER_ACK"),
+            "capture_phase": capture_phase, "shadow_only": True, "production_gate_applied": False,
+            "collection_mode": "POST_ORDER_ACK_ONLY_NO_MARKET_DELAY",
+            "reason": None if not CROSS_VENUE_BASIS_SHADOW_ENABLED else "requires_acknowledged_binance_backed_crypto_entry",
+        }
+    signal["cross_venue_basis"] = basis
+    execution["cross_venue_basis"] = basis
+    if isinstance(execution.get("executed_signal"), dict):
+        execution["executed_signal"]["cross_venue_basis"] = basis
+    if isinstance(execution.get("setup"), dict):
+        execution["setup"]["cross_venue_basis"] = basis
+    if event_id:
+        _append_execution_ledger(event_id, attempt_id, "SHADOW_CROSS_VENUE_BASIS_POST_ORDER_ACK", basis)
+
+
 def _normalize_position_direction(position: dict[str, Any]) -> str | None:
     """Normalize BingX position-side semantics into LONG/SHORT.
 
@@ -2131,7 +2337,7 @@ def _normalize_position_direction(position: dict[str, Any]) -> str | None:
 def _position_keys(positions: list[dict]) -> set[tuple[str, str]]:
     out: set[tuple[str, str]] = set()
     for p in positions:
-        symbol = str(p.get("symbol", "")).upper()
+        symbol = str(p.get("symbol", "")).strip().upper().replace("-", "").replace("_", "")
         direction = _normalize_position_direction(p)
         try:
             qty = abs(float(p.get("positionAmt", 0) or 0))
@@ -2185,7 +2391,12 @@ def _find_recent_unresolved_engine_entry(symbol: str, direction: str, *, max_age
         stamp = _coerce_utc_timestamp(result.get("execution_call_start_ts") or result.get("order_submit_ts"))
         if stamp is None or (now - stamp).total_seconds() < 0 or (now - stamp).total_seconds() > max_age_seconds:
             continue
-        return {"event_id": str(row.get("event_id") or ""), "row": row, "result": result, "source": "trades_journal"}
+        return {
+            "event_id": str(row.get("event_id") or ""),
+            "attempt_id": row.get("attempt_id") or result.get("attempt_id"),
+            "position_id": row.get("position_id") or result.get("position_id"),
+            "row": row, "result": result, "source": "trades_journal",
+        }
 
     # The process can die after ORDER_ACK/POSITION_FILL but before writing the
     # result row in trades.jsonl. The append-only execution ledger is the second
@@ -2284,8 +2495,10 @@ def _find_recent_unresolved_engine_entry(symbol: str, direction: str, *, max_age
             continue
         return {
             "event_id": event_id,
+            "attempt_id": start.get("attempt_id") or ack.get("attempt_id") or (identity or {}).get("attempt_id"),
+            "position_id": start.get("position_id") or event_id,
             "row": start,
-            "result": {"status": "entry_state_unverified", "execution_call_start_ts": (identity or {}).get("ledger_ts") if ack.get("stage") == "ORDER_ACK_RECONCILED_BY_CLIENT_ID" else start.get("ledger_ts"), "order": {"order_id": ack.get("order_id"), "client_order_id": ack.get("client_order_id")}},
+            "result": {"status": "entry_state_unverified", "attempt_id": start.get("attempt_id") or ack.get("attempt_id"), "position_id": start.get("position_id") or event_id, "execution_call_start_ts": (identity or {}).get("ledger_ts") if ack.get("stage") == "ORDER_ACK_RECONCILED_BY_CLIENT_ID" else start.get("ledger_ts"), "order": {"order_id": ack.get("order_id"), "client_order_id": ack.get("client_order_id")}},
             "source": "execution_ledger_client_id_reconciliation" if ack.get("stage") == "ORDER_ACK_RECONCILED_BY_CLIENT_ID" else "execution_ledger",
         }
     return None
@@ -2363,10 +2576,21 @@ def _remaining_tp_levels_after_partial_fills(
     return remaining, None
 
 
-def reconcile_all_open_positions() -> bool:
+def reconcile_all_open_positions(*, open_orders_snapshot: dict[str, Any] | None = None) -> bool:
     """Reconcile positions; False means ownership/protection is not trustworthy."""
     started = time.time()
     unresolved = False
+    snapshot_orders: list[dict[str, Any]] | None = None
+    snapshot_orders_captured_at_ms = 0
+    if isinstance(open_orders_snapshot, dict):
+        captured_at_ms = int(open_orders_snapshot.get("captured_at_ms") or 0)
+        candidate_orders = open_orders_snapshot.get("orders")
+        snapshot_age_ms = int(time.time() * 1000) - captured_at_ms if captured_at_ms > 0 else 10**12
+        if snapshot_age_ms <= max(250, int(os.environ.get("RECON_OPEN_ORDERS_SNAPSHOT_MAX_AGE_MS", "3000"))) and isinstance(candidate_orders, list) and all(isinstance(row, dict) for row in candidate_orders):
+            snapshot_orders = candidate_orders
+            snapshot_orders_captured_at_ms = captured_at_ms
+        else:
+            log.info("[RECON_OPEN_ORDERS_SNAPSHOT] snapshot not used; age_ms=%s", snapshot_age_ms)
     try:
         positions = get_positions(timeout_sec=float(os.environ.get("RECONCILIATION_HTTP_TIMEOUT_SEC", "5")), retryable=False)
     except Exception as exc:
@@ -2417,6 +2641,8 @@ def reconcile_all_open_positions() -> bool:
                 )
             reconciliation_changed = True
         if reconciliation_changed:
+            snapshot_orders = None
+            snapshot_orders_captured_at_ms = 0
             # Cancellation may race a partial fill. Never size protection from the
             # position list captured before the cancellation/settlement attempts.
             try:
@@ -2431,6 +2657,11 @@ def reconcile_all_open_positions() -> bool:
 
     for p in positions:
         if time.time() - started >= RECONCILIATION_MAX_SECONDS:
+            unresolved = True
+            log.critical(
+                "[RECON_TIMEOUT] reconciliation exceeded %.1fs; remaining positions are unresolved and new entries stay blocked",
+                RECONCILIATION_MAX_SECONDS,
+            )
             break
         symbol = str(p.get("symbol", "")).upper()
         side = _normalize_position_direction(p)
@@ -2497,13 +2728,13 @@ def reconcile_all_open_positions() -> bool:
                             source="ORPHAN_ENGINE_POSITION_RECOVERY", close_event_ts_ms=None,
                             retry_number=0, position_check={"status": "not_found"}, result=cleanup_result,
                         )
-                        _append_execution_ledger(event_id, None, "ORPHAN_ENGINE_POSITION_RECOVERY", {
+                        _append_execution_ledger(event_id, unresolved_entry.get("attempt_id"), "ORPHAN_ENGINE_POSITION_RECOVERY", {
                             "status": "closed_verified", "symbol": symbol, "direction": side,
                             "previous_exchange_qty": qty, "previous_exchange_avg_price": avg,
                             "close": close_result, "protection_cleanup": cleanup_result,
                         })
                         telemetry.record_position_reconciliation(
-                            event_id=event_id, attempt_id=None, position_id=event_id,
+                            event_id=event_id, attempt_id=unresolved_entry.get("attempt_id"), position_id=unresolved_entry.get("position_id") or event_id,
                             symbol=symbol, direction=side, status="ORPHAN_ENGINE_POSITION_CLOSED_VERIFIED",
                             internal_remaining_qty=qty, exchange_position_qty=0.0,
                             exchange_avg_price=avg, position_gone=True,
@@ -2511,7 +2742,7 @@ def reconcile_all_open_positions() -> bool:
                         log.critical("[RECON_ORPHAN_ENGINE_RECOVERY] close verified event=%s symbol=%s side=%s", event_id, symbol, side)
                         continue
                     unresolved = True
-                    _append_execution_ledger(event_id, None, "ORPHAN_ENGINE_POSITION_RECOVERY", {
+                    _append_execution_ledger(event_id, unresolved_entry.get("attempt_id"), "ORPHAN_ENGINE_POSITION_RECOVERY", {
                         "status": "close_unverified", "symbol": symbol, "direction": side,
                         "exchange_qty": qty, "exchange_avg_price": avg, "close": close_result,
                         "action": "left_existing_exchange_protection_untouched",
@@ -2550,8 +2781,8 @@ def reconcile_all_open_positions() -> bool:
         tp_levels = setup.get("tp_levels") if isinstance(setup.get("tp_levels"), list) else None
         if not tp_levels:
             tp_levels = [
-                {"leg": "tp1", "pnl_pct": TP1_PCT, "close_fraction": 0.50},
-                {"leg": "tp2", "pnl_pct": TP2_PCT, "close_fraction": 0.50},
+                {"leg": "tp1", "pnl_pct": TP1_PCT, "close_fraction": TP1_FRACTION},
+                {"leg": "tp2", "pnl_pct": TP2_PCT, "close_fraction": TP2_FRACTION},
             ]
 
         hit_legs = set(trade.get("hit_legs", []))
@@ -2571,6 +2802,69 @@ def reconcile_all_open_positions() -> bool:
         }
         completed_tp_legs = {str(x).casefold() for x in (trade.get("completed_tp_legs") or [])}
         recovered_filled_orders = []
+        initial_qty_for_recovery = abs(float(trade.get("initial_qty") or 0.0))
+        qty_tolerance_for_recovery = max(1e-12, initial_qty_for_recovery * 1e-8)
+        recorded_tp_fill_qty = trade.get("tp_filled_qty") if isinstance(trade.get("tp_filled_qty"), dict) else {}
+        def _has_positive_tp_fill(value: Any) -> bool:
+            try:
+                return float(value or 0.0) > 0
+            except (TypeError, ValueError):
+                return False
+        has_recorded_tp_fill_qty = any(_has_positive_tp_fill(value) for value in recorded_tp_fill_qty.values())
+        has_pending_tp_reconciliation = any(
+            isinstance(row, dict) and str(row.get("reconciliation_state") or "").upper()
+            in {"PENDING_PARTIAL_FILL", "PENDING_FILLED_TP_BOOKING"}
+            for row in active_tp_orders
+        )
+        if (
+            initial_qty_for_recovery > 0
+            and qty < initial_qty_for_recovery - qty_tolerance_for_recovery
+            and not hit_legs
+            and not has_recorded_tp_fill_qty
+            and not has_pending_tp_reconciliation
+        ):
+            # A position-size reduction is a reason to inspect the existing TP
+            # identities, not proof of which leg filled. Query them before any
+            # protection rebuild can replace an exchange order that actually ran.
+            for active_tp in active_tp_orders:
+                if not isinstance(active_tp, dict) or not active_tp.get("order_id"):
+                    continue
+                if active_tp.get("recovered_execution_pending"):
+                    continue
+                try:
+                    active_evidence = get_order_by_identity(
+                        symbol,
+                        str(active_tp.get("order_id")),
+                        client_order_id=str(active_tp.get("client_order_id") or active_tp.get("clientOrderId") or "") or None,
+                        order_lookup=get_order,
+                    )
+                except Exception as exc:
+                    log.warning(
+                        "[RECON_TP_SHRUNK_POSITION] status lookup failed event=%s symbol=%s leg=%s order=%s error=%s",
+                        event_id, symbol, active_tp.get("leg"), active_tp.get("order_id"), exc,
+                    )
+                    continue
+                if not isinstance(active_evidence, dict) or active_evidence.get("status") != "ok":
+                    continue
+                active_order_status = str(active_evidence.get("order_status") or "").upper()
+                try:
+                    active_executed_qty = abs(float(active_evidence.get("executed_qty") or 0.0))
+                except (TypeError, ValueError):
+                    active_executed_qty = 0.0
+                if active_executed_qty <= 0 or active_order_status not in {
+                    "FILLED", "PARTIALLY_FILLED", "CANCELED", "CANCELLED", "EXPIRED",
+                }:
+                    continue
+                recovered_active = dict(active_tp)
+                recovered_active.update({
+                    "status": active_order_status,
+                    "executed_qty": active_executed_qty,
+                    "avg_price": float(active_evidence.get("avg_price") or 0.0),
+                    "exchange_update_time_ms": active_evidence.get("update_time_ms"),
+                    "recovered_execution_pending": True,
+                    "reconciliation_state": "PENDING_PARTIAL_FILL" if active_order_status != "FILLED" else "PENDING_FILLED_TP_BOOKING",
+                })
+                recovered_filled_orders.append(recovered_active)
         for original_tp in original_tp_orders:
             if not isinstance(original_tp, dict):
                 continue
@@ -2661,10 +2955,35 @@ def reconcile_all_open_positions() -> bool:
 
         try:
             try:
-                result = ensure_directional_protection(
-                    symbol, side, avg, qty, stop_loss_pct, tp_levels, trade_id=str(event_id)
+                max_snapshot_age_ms = max(250, int(os.environ.get("RECON_OPEN_ORDERS_SNAPSHOT_MAX_AGE_MS", "3000")))
+                orders_snapshot_for_position = (
+                    snapshot_orders
+                    if snapshot_orders is not None
+                    and snapshot_orders_captured_at_ms > 0
+                    and int(time.time() * 1000) - snapshot_orders_captured_at_ms <= max_snapshot_age_ms
+                    else None
                 )
+                result = ensure_directional_protection(
+                    symbol, side, avg, qty, stop_loss_pct, tp_levels, trade_id=str(event_id),
+                    initial_entry=False,
+                    open_orders_snapshot=orders_snapshot_for_position,
+                )
+                if orders_snapshot_for_position is not None:
+                    sl_status = str((result.get("sl_result") or {}).get("status") or "").casefold() if isinstance(result.get("sl_result"), dict) else ""
+                    tp_statuses = [str(row.get("status") or "").casefold() for row in result.get("tp_orders", []) if isinstance(row, dict)]
+                    if (
+                        result.get("status") != "PROTECTED"
+                        or sl_status != "already_exists"
+                        or len(tp_statuses) != len(tp_levels)
+                        or any(status != "already_exists" for status in tp_statuses)
+                    ):
+                        # Any possible order mutation invalidates the account-wide
+                        # snapshot for later positions in this same reconciliation.
+                        snapshot_orders = None
+                        snapshot_orders_captured_at_ms = 0
             except Exception as protection_exc:
+                snapshot_orders = None
+                snapshot_orders_captured_at_ms = 0
                 result = {
                     "status": "PROTECTION_FAILED",
                     "error": f"ensure_directional_protection raised: {type(protection_exc).__name__}: {protection_exc}",
@@ -2762,7 +3081,14 @@ def reconcile_all_open_positions() -> bool:
                     log.error("[RECON_PROTECTION_PARTIAL] %s %s event=%s: verified SL retained; TP protection incomplete, blocking new entries until repaired", symbol, side, event_id)
             else:
                 unresolved = True
-                log.critical("[RECON_PROTECTION_UNVERIFIED] %s %s event=%s status=%s error=%s; attempting verified emergency close", symbol, side, event_id, result.get("status"), result.get("error"))
+                log.critical(
+                    "[RECON_PROTECTION_UNVERIFIED] %s %s event=%s status=%s failure_class=%s error=%s full_protection_result=%s; attempting verified emergency close",
+                    symbol, side, event_id, result.get("status"), result.get("failure_class"), result.get("error"), result,
+                )
+                _append_execution_ledger(str(event_id), trade.get("attempt_id"), "RECON_PROTECTION_FAILURE", {
+                    "symbol": symbol, "direction": side, "qty": qty,
+                    "protection_result": result,
+                })
                 try:
                     close_result = _emergency_close_and_verify(
                         symbol, side, qty, str(event_id),
@@ -2799,7 +3125,7 @@ def reconcile_all_open_positions() -> bool:
     # Second pass: local active trades missing from the exchange position snapshot.
     exchange_keys = _position_keys(positions)
     normalized_exchange_keys = {
-        (str(symbol).upper().replace("-USDT", "").replace("-", ""), str(direction).upper())
+        (_display_symbol(symbol), str(direction).upper())
         for symbol, direction in exchange_keys
     }
     for event_id, trade in active.items():
@@ -2807,7 +3133,7 @@ def reconcile_all_open_positions() -> bool:
             continue
         symbol = str(trade.get("symbol", "")).upper()
         direction = str(trade.get("direction", "")).upper()
-        norm_symbol = symbol.replace("-USDT", "").replace("-", "")
+        norm_symbol = _display_symbol(symbol)
         if not symbol or direction not in {"LONG", "SHORT"}:
             continue
         if (norm_symbol, direction) not in normalized_exchange_keys:
@@ -2990,18 +3316,16 @@ def _build_setup(signal: dict[str, Any]) -> dict[str, Any]:
         "entry_reference": float(signal["entry"]),
         "invalidation_price": float(signal["sl"]),
         "risk_pct": risk_pct,
-        "target_rr": float(signal.get("tp3_rr", TP3_PCT / FIXED_STOP_PCT)),
+        "target_rr": float(signal.get("tp2_rr", TP2_PCT / FIXED_STOP_PCT)),
         "planned_weighted_rr": (
             float(signal.get("tp1_rr", TP1_PCT / FIXED_STOP_PCT)) * TP1_FRACTION
             + float(signal.get("tp2_rr", TP2_PCT / FIXED_STOP_PCT)) * TP2_FRACTION
-            + float(signal.get("tp3_rr", TP3_PCT / FIXED_STOP_PCT)) * TP3_FRACTION
         ),
         "tp_levels": [
             {"leg": "tp1", "pnl_pct": TP1_PCT, "close_fraction": TP1_FRACTION, "price": float(signal["tp1"])},
             {"leg": "tp2", "pnl_pct": TP2_PCT, "close_fraction": TP2_FRACTION, "price": float(signal["tp2"])},
-            {"leg": "tp3", "pnl_pct": TP3_PCT, "close_fraction": TP3_FRACTION, "price": float(signal["tp3"])},
         ],
-        "target_price": float(signal["tp3"]),
+        "target_price": float(signal["tp2"]),
         "zone": signal.get("zone", {}),
         "zone_counts": dict(signal.get("zone_counts", {})) if isinstance(signal.get("zone_counts"), dict) else {},
         "confirmation": signal.get("confirmation", {}),
@@ -3023,14 +3347,13 @@ def _validate_trade_geometry(
         sl = float(signal["sl"])
         tp1 = float(signal["tp1"])
         tp2 = float(signal["tp2"])
-        tp3 = float(signal["tp3"])
         risk_pct = float(signal["risk_pct"])
     except (KeyError, TypeError, ValueError) as exc:
         return False, f"invalid_numeric_setup: {exc}"
-    values = {"entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3, "risk_pct": risk_pct}
+    values = {"entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2, "risk_pct": risk_pct}
     if any(not math.isfinite(v) for v in values.values()):
         return False, "non_finite_setup"
-    if min(entry, sl, tp1, tp2, tp3) <= 0:
+    if min(entry, sl, tp1, tp2) <= 0:
         return False, "non_positive_price"
     if risk_pct <= 0:
         return False, f"non_positive_risk_pct={risk_pct}"
@@ -3054,19 +3377,19 @@ def _validate_trade_geometry(
     if direction == "LONG":
         if not sl < entry:
             return False, f"LONG invalid SL: sl={sl} entry={entry}"
-        if not (tp1 > entry and tp2 > tp1 and tp3 > tp2):
-            return False, f"LONG invalid TP geometry: entry={entry} tp1={tp1} tp2={tp2} tp3={tp3}"
+        if not (tp1 > entry and tp2 > tp1):
+            return False, f"LONG invalid TP geometry: entry={entry} tp1={tp1} tp2={tp2}"
     elif direction == "SHORT":
         if not sl > entry:
             return False, f"SHORT invalid SL: sl={sl} entry={entry}"
-        if not (tp1 < entry and tp2 < tp1 and tp3 < tp2):
-            return False, f"SHORT invalid TP geometry: entry={entry} tp1={tp1} tp2={tp2} tp3={tp3}"
+        if not (tp1 < entry and tp2 < tp1):
+            return False, f"SHORT invalid TP geometry: entry={entry} tp1={tp1} tp2={tp2}"
     else:
         return False, f"invalid_direction={direction}"
     return True, "ok"
 
 
-def _protection_geometry_from_fill(direction: str, avg_price: float, risk_pct: float) -> tuple[float, float, float, float]:
+def _protection_geometry_from_fill(direction: str, avg_price: float, risk_pct: float) -> tuple[float, float, float]:
     # Kept as a small geometry helper for tests/diagnostics. Production uses the
     # same fixed stop percentage through _rebase_protection_after_fill().
     risk = avg_price * risk_pct / 100.0
@@ -3075,13 +3398,11 @@ def _protection_geometry_from_fill(direction: str, avg_price: float, risk_pct: f
             avg_price - risk,
             avg_price * (1.0 + TP1_PCT / 100.0),
             avg_price * (1.0 + TP2_PCT / 100.0),
-            avg_price * (1.0 + TP3_PCT / 100.0),
         )
     return (
         avg_price + risk,
         avg_price * (1.0 - TP1_PCT / 100.0),
         avg_price * (1.0 - TP2_PCT / 100.0),
-        avg_price * (1.0 - TP3_PCT / 100.0),
     )
 
 
@@ -3152,15 +3473,12 @@ def _rebase_protection_after_fill(signal: dict[str, Any], avg_price: float) -> d
     # only as metadata/diagnostic context; it no longer compresses TP distance.
     tp1_distance = entry * TP1_PCT / 100.0
     tp2_distance = entry * TP2_PCT / 100.0
-    tp3_distance = entry * TP3_PCT / 100.0
     if direction == "LONG":
         tp1 = entry + tp1_distance
         tp2 = entry + tp2_distance
-        tp3 = entry + tp3_distance
     else:
         tp1 = entry - tp1_distance
         tp2 = entry - tp2_distance
-        tp3 = entry - tp3_distance
     target_source = "fixed_entry_percentage_after_fill"
 
     return {
@@ -3168,12 +3486,10 @@ def _rebase_protection_after_fill(signal: dict[str, Any], avg_price: float) -> d
         "sl": sl,
         "tp1": tp1,
         "tp2": tp2,
-        "tp3": tp3,
         "risk_abs": risk,
         "risk_pct": fixed_stop_pct,
         "tp1_rr": abs(tp1 - entry) / risk,
         "tp2_rr": abs(tp2 - entry) / risk,
-        "tp3_rr": abs(tp3 - entry) / risk,
         "target_source": target_source,
         "obstacle_price": obstacle,
     }
@@ -3448,11 +3764,13 @@ def _rollback_after_registration_failure(
     rollback path.  The result is deterministic: either the exchange position is
     verified closed, or the result is explicitly marked unverified.
     """
+    attempt_id = (executed_signal or {}).get("attempt_id")
+    position_id = (executed_signal or {}).get("position_id") or event_id
     try:
         telemetry.record_state_conflict(
             event_id=event_id,
-            attempt_id=None,
-            position_id=event_id,
+            attempt_id=attempt_id,
+            position_id=position_id,
             order_id=(order or {}).get("order_id") if isinstance(order, dict) else None,
             symbol=symbol,
             direction=direction,
@@ -3465,7 +3783,7 @@ def _rollback_after_registration_failure(
 
     _append_execution_ledger(
         event_id,
-        None,
+        attempt_id,
         "ACTIVE_TRADE_REGISTRATION_FAILED",
         {
             "status": "ROLLBACK_REQUIRED",
@@ -3500,7 +3818,7 @@ def _rollback_after_registration_failure(
     final_status = "opened_then_emergency_closed" if rollback_verified else "opened_registration_failed_close_unverified"
     _append_execution_ledger(
         event_id,
-        None,
+        attempt_id,
         "REGISTRATION_ROLLBACK_RESULT",
         {
             "status": final_status,
@@ -3512,8 +3830,8 @@ def _rollback_after_registration_failure(
     try:
         telemetry.record_position_reconciliation(
             event_id=event_id,
-            attempt_id=None,
-            position_id=event_id,
+            attempt_id=attempt_id,
+            position_id=position_id,
             symbol=symbol,
             direction=direction,
             status="ROLLBACK_CLOSED" if rollback_verified else "ROLLBACK_CLOSE_UNVERIFIED",
@@ -3525,13 +3843,15 @@ def _rollback_after_registration_failure(
             protection_cleanup_status=cleanup.get("status"),
         )
     except Exception as exc:
-        _append_execution_ledger(event_id, None, "REGISTRATION_ROLLBACK_TELEMETRY_FAILED", {"error": f"{type(exc).__name__}: {exc}"})
+        _append_execution_ledger(event_id, attempt_id, "REGISTRATION_ROLLBACK_TELEMETRY_FAILED", {"error": f"{type(exc).__name__}: {exc}"})
     try:
         _append_jsonl(
             TRADES_PATH,
             {
                 "record_type": "TRADE_ROLLBACK",
                 "event_id": event_id,
+                "attempt_id": attempt_id,
+                "position_id": position_id,
                 "symbol": symbol,
                 "direction": direction,
                 "entry_order": order or {},
@@ -3592,12 +3912,10 @@ def _build_actual_signal_from_rebase(signal: dict[str, Any], rebased: dict[str, 
         "sl": float(rebased["sl"]),
         "tp1": float(rebased["tp1"]),
         "tp2": float(rebased["tp2"]),
-        "tp3": float(rebased["tp3"]),
         "risk_pct": float(rebased["risk_pct"]),
         "risk_abs": float(rebased["risk_abs"]),
         "tp1_rr": float(rebased["tp1_rr"]),
         "tp2_rr": float(rebased["tp2_rr"]),
-        "tp3_rr": float(rebased["tp3_rr"]),
         "target": {
             **(signal.get("target") if isinstance(signal.get("target"), dict) else {}),
             "source": rebased["target_source"],
@@ -3613,18 +3931,18 @@ def _validate_exchange_price_distinctness(signal: dict[str, Any]) -> tuple[bool,
         contract = get_contract(signal["symbol"]) or {}
         price_precision = int(contract.get("pricePrecision") or 0)
         fmt = lambda x: f"{float(x):.{price_precision}f}"
-        entry, sl, tp1, tp2, tp3 = (float(signal[k]) for k in ("entry", "sl", "tp1", "tp2", "tp3"))
+        entry, sl, tp1, tp2 = (float(signal[k]) for k in ("entry", "sl", "tp1", "tp2"))
     except (KeyError, TypeError, ValueError) as exc:
         return False, f"price_precision_validation_failed: {exc}"
     if fmt(entry) == fmt(sl):
         return False, f"SL collapses to entry at pricePrecision={price_precision}: entry={fmt(entry)} sl={fmt(sl)}"
     if fmt(entry) == fmt(tp1):
         return False, f"TP1 collapses to entry at pricePrecision={price_precision}: entry={fmt(entry)} tp1={fmt(tp1)}"
-    rounded_targets = [fmt(tp1), fmt(tp2), fmt(tp3)]
-    if fmt(entry) in rounded_targets or len(set(rounded_targets)) != 3:
+    rounded_targets = [fmt(tp1), fmt(tp2)]
+    if fmt(entry) in rounded_targets or len(set(rounded_targets)) != 2:
         return False, (
             f"TP levels collapse at pricePrecision={price_precision}: "
-            f"entry={fmt(entry)} tp1={fmt(tp1)} tp2={fmt(tp2)} tp3={fmt(tp3)}"
+            f"entry={fmt(entry)} tp1={fmt(tp1)} tp2={fmt(tp2)}"
         )
     return True, "ok"
 
@@ -4023,22 +4341,6 @@ def execute_new_position(signal: dict[str, Any]) -> dict[str, Any]:
         }
     _append_execution_ledger(event_id, signal.get("attempt_id"), "PROTECTION_PREFLIGHT_READY", {"cancelled_order_ids": protection_capacity.get("cancelled_order_ids", []), "required_new_protection_orders": protection_capacity.get("required_new_protection_orders")})
 
-    # Optional inter-venue basis is a Shadow-only observation. It is disabled by
-    # default, bounded to one short no-retry Binance request, and never changes
-    # entry eligibility, score, size, price selection, or order parameters.
-    binance_basis_quote = None
-    basis_binance_symbol = _cross_venue_basis_symbol(signal)
-    basis_applicable = basis_binance_symbol is not None
-    if CROSS_VENUE_BASIS_SHADOW_ENABLED and basis_applicable:
-        try:
-            binance_basis_quote = fetch_book_ticker(
-                basis_binance_symbol,
-                timeout=CROSS_VENUE_BASIS_BINANCE_TIMEOUT_SEC,
-                retryable=False,
-            )
-        except Exception as basis_exc:
-            log.debug("[CROSS_VENUE_BASIS_SHADOW] %s unavailable: %s", symbol, type(basis_exc).__name__)
-
     # Revalidate against the actual BingX top-of-book immediately before MARKET.
     # The previous implementation validated the stale signal price and only
     # discovered changed risk/structure after the fill.
@@ -4049,23 +4351,14 @@ def execute_new_position(signal: dict[str, Any]) -> dict[str, Any]:
         _append_execution_ledger(event_id, signal.get("attempt_id"), "QUOTE_UNAVAILABLE", {"status": "execution_quote_unavailable", "error": reason})
         return {"status": "execution_quote_unavailable", "error": reason, "symbol": symbol, "direction": direction}
 
-    if CROSS_VENUE_BASIS_SHADOW_ENABLED and basis_applicable:
-        signal["cross_venue_basis"] = _build_cross_venue_basis_shadow(
-            direction, binance_basis_quote, execution_quote,
-        )
-        signal["cross_venue_basis"]["binance_symbol"] = basis_binance_symbol
-        _append_execution_ledger(
-            event_id, signal.get("attempt_id"), "SHADOW_CROSS_VENUE_BASIS",
-            signal["cross_venue_basis"],
-        )
-    else:
-        signal["cross_venue_basis"] = {
-            "status": "DISABLED" if not CROSS_VENUE_BASIS_SHADOW_ENABLED else "NOT_APPLICABLE",
-            "shadow_only": True,
-            "production_gate_applied": False,
-            "collection_mode": "LOCAL_ONLY_NO_BINANCE_BASIS_REQUEST",
-            "reason": None if not CROSS_VENUE_BASIS_SHADOW_ENABLED else "requires_binance_provider_and_crypto_asset_class",
-        }
+    # Cross-venue collection is intentionally deferred until after ORDER_ACK and
+    # protection; the local pre-entry feature snapshot records it as pending.
+    signal["cross_venue_basis"] = {
+        "status": "PENDING_POST_ORDER_ACK" if CROSS_VENUE_BASIS_SHADOW_ENABLED else "DISABLED",
+        "capture_phase": "POST_ORDER_ACK", "shadow_only": True,
+        "production_gate_applied": False,
+        "collection_mode": "POST_ORDER_ACK_ONLY_NO_MARKET_DELAY",
+    }
 
     _append_execution_ledger(event_id, signal.get("attempt_id"), "PRE_ENTRY_QUOTE", {
         "bid": execution_quote.get("bid"),
@@ -4588,7 +4881,13 @@ def execute_new_position(signal: dict[str, Any]) -> dict[str, Any]:
         signed_entry_slippage_pct = float("inf")
         execution_slippage_pct = float("inf")
 
-    idempotent_replay = bool(isinstance(order, dict) and order.get("idempotency") == "existing_client_order_resolved_before_post")
+    idempotent_replay = bool(
+        isinstance(order, dict)
+        and order.get("idempotency") in {
+            "existing_client_order_resolved_before_post",
+            "terminal_client_order_with_partial_fill",
+        }
+    )
     if idempotent_replay:
         # The position may have been filled before this scan and the preflight quote
         # is not contemporaneous with that fill. Do not convert current mark-to-market
@@ -4643,12 +4942,10 @@ def execute_new_position(signal: dict[str, Any]) -> dict[str, Any]:
     sl_price = float(rebased["sl"])
     tp1_price = float(rebased["tp1"])
     tp2_price = float(rebased["tp2"])
-    tp3_price = float(rebased["tp3"])
     actual_risk_abs = float(rebased["risk_abs"])
     actual_risk_pct = float(rebased["risk_pct"])
     tp1_pnl_pct = (abs(tp1_price - avg_price) / avg_price) * 100.0
     tp2_pnl_pct = (abs(tp2_price - avg_price) / avg_price) * 100.0
-    tp3_pnl_pct = (abs(tp3_price - avg_price) / avg_price) * 100.0
     actual_signal = _build_actual_signal_from_rebase(signal, rebased)
     distinct, precision_reason = _validate_exchange_price_distinctness(actual_signal)
     if not distinct:
@@ -4673,18 +4970,16 @@ def execute_new_position(signal: dict[str, Any]) -> dict[str, Any]:
     setup["execution_slippage_pct"] = execution_slippage_pct
     setup["invalidation_price"] = sl_price
     setup["risk_pct"] = actual_risk_pct
-    setup["target_rr"] = actual_signal["tp3_rr"]
+    setup["target_rr"] = actual_signal["tp2_rr"]
     setup["planned_weighted_rr"] = (
         actual_signal["tp1_rr"] * TP1_FRACTION
         + actual_signal["tp2_rr"] * TP2_FRACTION
-        + actual_signal["tp3_rr"] * TP3_FRACTION
     )
     setup["tp_levels"] = [
         {"leg": "tp1", "pnl_pct": tp1_pnl_pct, "close_fraction": TP1_FRACTION, "price": tp1_price},
         {"leg": "tp2", "pnl_pct": tp2_pnl_pct, "close_fraction": TP2_FRACTION, "price": tp2_price},
-        {"leg": "tp3", "pnl_pct": tp3_pnl_pct, "close_fraction": TP3_FRACTION, "price": tp3_price},
     ]
-    setup["target_price"] = tp3_price
+    setup["target_price"] = tp2_price
     setup["entry_order"] = order if isinstance(order, dict) else {}
     setup["entry_order_reconciliation"] = dict(entry_settlement)
     setup["entry_remainder_unverified"] = entry_settlement.get("status") != "settled"
@@ -4708,14 +5003,11 @@ def execute_new_position(signal: dict[str, Any]) -> dict[str, Any]:
         "sl_price": sl_price,
         "tp1_price": tp1_price,
         "tp2_price": tp2_price,
-        "tp3_price": tp3_price,
         "stop_pct": actual_risk_pct,
         "tp1_pct": tp1_pnl_pct,
         "tp2_pct": tp2_pnl_pct,
-        "tp3_pct": tp3_pnl_pct,
         "tp1_fraction": TP1_FRACTION,
         "tp2_fraction": TP2_FRACTION,
-        "tp3_fraction": TP3_FRACTION,
         "be_rule": "after_tp1_filled",
         "quote_source": execution_quote.get("quote_source"),
         "execution_reference_quality": execution_quote.get("execution_reference_quality"),
@@ -4735,9 +5027,9 @@ def execute_new_position(signal: dict[str, Any]) -> dict[str, Any]:
     setup["code_commit_sha"] = CODE_COMMIT_SHA
 
     log.info(
-        "[EXEC_POST_FILL_REBASED] %s %s | fill=%s sl=%s tp1=%s tp2=%s tp3=%s tp1_rr=%.3f tp2_rr=%.3f tp3_rr=%.3f target_source=%s",
-        symbol, direction, avg_price, sl_price, tp1_price, tp2_price, tp3_price,
-        actual_signal["tp1_rr"], actual_signal["tp2_rr"], actual_signal["tp3_rr"], rebased["target_source"],
+        "[EXEC_POST_FILL_REBASED] %s %s | fill=%s sl=%s tp1=%s tp2=%s tp1_rr=%.3f tp2_rr=%.3f target_source=%s",
+        symbol, direction, avg_price, sl_price, tp1_price, tp2_price,
+        actual_signal["tp1_rr"], actual_signal["tp2_rr"], rebased["target_source"],
     )
 
     protection_started_ts = pd.Timestamp.now(tz="UTC")
@@ -4770,7 +5062,12 @@ def execute_new_position(signal: dict[str, Any]) -> dict[str, Any]:
         "protection_seconds": _elapsed_seconds(signal.get("protection_started_ts"), signal.get("protection_finished_ts")),
     })
     setup["execution_snapshot"]["protection_status"] = protection.get("status")
-    _append_execution_ledger(event_id, signal.get("attempt_id"), "PROTECTION_RESULT", {"status": protection.get("status"), "error": protection.get("error"), "sl_order": protection.get("sl_result"), "tp_orders": protection.get("tp_orders", [])})
+    _append_execution_ledger(event_id, signal.get("attempt_id"), "PROTECTION_RESULT", {
+        "status": protection.get("status"),
+        "failure_class": protection.get("failure_class"),
+        "error": protection.get("error"),
+        "protection_result": protection,
+    })
     sl_result = protection.get("sl_result") if isinstance(protection.get("sl_result"), dict) else {}
     if str(sl_result.get("status", "")).lower() in {"error", "rejected", "failed", "unverified", "sl_unverified"} or sl_result.get("error"):
         error_code, error_message = telemetry.parse_exchange_error(sl_result.get("error"), default_code=sl_result.get("code"))
@@ -4898,7 +5195,7 @@ def execute_new_position(signal: dict[str, Any]) -> dict[str, Any]:
 
     _append_execution_ledger(event_id, signal.get("attempt_id"), "PROTECTED_POSITION", {
         "fill_price": avg_price, "sl_price": sl_price,
-        "tp1_price": tp1_price, "tp2_price": tp2_price, "tp3_price": tp3_price,
+        "tp1_price": tp1_price, "tp2_price": tp2_price,
         "risk_pct": actual_risk_pct, "planned_weighted_rr": setup["planned_weighted_rr"],
         "tp_levels": setup["tp_levels"],
     })
@@ -4974,10 +5271,8 @@ def execute_new_position(signal: dict[str, Any]) -> dict[str, Any]:
             "stop_pct": actual_risk_pct,
             "tp1_pct": tp1_pnl_pct,
             "tp2_pct": tp2_pnl_pct,
-            "tp3_pct": tp3_pnl_pct,
             "tp1_fraction": TP1_FRACTION,
             "tp2_fraction": TP2_FRACTION,
-            "tp3_fraction": TP3_FRACTION,
             "be_rule": "after_tp1_filled",
             "quote_source": execution_quote.get("quote_source"),
             "quote_sources_attempted": execution_quote.get("quote_sources_attempted"),
@@ -5225,9 +5520,11 @@ def _prefetch_missing_research_5m_bars(
         if research.market_bar_history_seeded(
             str(payload.get("symbol") or ""), "5m", str(payload.get("provider") or "binance"),
             cursor_snapshot=cursor_snapshot,
-        ):
+        ) and (payload.get("demand") or payload.get("supply")):
             already_seeded += 1
         else:
+            # A seeded cursor only records that a historical seed happened once;
+            # it does not mean all current zone/forward observations are covered.
             pending.append(payload)
     if not pending:
         if already_seeded:
@@ -5428,8 +5725,8 @@ def main() -> None:
     scan_id = f"SCAN_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8].upper()}"
     _init_diagnostic_log()
     log.info(
-        "[RUN_DIAGNOSTIC] scan_id=%s strategy=%s | universe=%s | trigger=5m_%s | zone_tf=1h | stop=%.2f%% | tp1=%.2f%% | tp2=%.2f%% | tp3=%.2f%% | be=after_tp1_filled | max_5m_age_min=%.1f | structure_min=%.2fR | data_stale_hours=%.2f",
-        scan_id, (STRATEGY_VERSION if ZONE_TRIGGER_MODE == "midpoint" else f"{STRATEGY_VERSION}-zone-touch-test"), ("150" if FUNDAMENTAL_WHITELIST_ENABLED else "ALL_ACTIVE_BINGX"), ZONE_TRIGGER_MODE, FIXED_STOP_PCT, TP1_PCT, TP2_PCT, TP3_PCT,
+        "[RUN_DIAGNOSTIC] scan_id=%s strategy=%s | universe=%s | trigger=5m_%s | zone_tf=1h | stop=%.2f%% | tp1=%.2f%% | tp2=%.2f%% | be=after_tp1_filled | max_5m_age_min=%.1f | structure_min=%.2fR | data_stale_hours=%.2f",
+        scan_id, (STRATEGY_VERSION if ZONE_TRIGGER_MODE == "midpoint" else f"{STRATEGY_VERSION}-zone-touch-test"), ("150" if FUNDAMENTAL_WHITELIST_ENABLED else "ALL_ACTIVE_BINGX"), ZONE_TRIGGER_MODE, FIXED_STOP_PCT, TP1_PCT, TP2_PCT,
         MAX_5M_TRIGGER_AGE_MINUTES, MIN_STRUCTURE_ROOM_R, MAX_DATA_STALENESS_HOURS,
     )
     research.update_manifest_run(
@@ -5437,8 +5734,8 @@ def main() -> None:
         effective_config={
             "execution_enabled": EXECUTION_ENABLED, "fundamental_whitelist_enabled": FUNDAMENTAL_WHITELIST_ENABLED,
             "zone_trigger_mode": ZONE_TRIGGER_MODE, "fixed_stop_pct": FIXED_STOP_PCT,
-            "tp1_pct": TP1_PCT, "tp2_pct": TP2_PCT, "tp3_pct": TP3_PCT,
-            "tp1_close_fraction": TP1_FRACTION, "tp2_close_fraction": TP2_FRACTION, "tp3_close_fraction": TP3_FRACTION,
+            "tp1_pct": TP1_PCT, "tp2_pct": TP2_PCT,
+            "tp1_close_fraction": TP1_FRACTION, "tp2_close_fraction": TP2_FRACTION,
             "min_structure_room_r": MIN_STRUCTURE_ROOM_R,
             "require_directional_candle": REQUIRE_DIRECTIONAL_CANDLE, "require_structure_obstacle": REQUIRE_STRUCTURE_OBSTACLE,
             "open_position_cap_enabled": False, "trades_per_cycle_cap_enabled": False, "max_entry_slippage_pct": MAX_ENTRY_SLIPPAGE_PCT, "max_entry_signal_displacement_pct": MAX_ENTRY_SIGNAL_DISPLACEMENT_PCT,
@@ -5501,6 +5798,7 @@ def main() -> None:
                 })
             except Exception:
                 pass
+    pre_scan_open_orders_snapshot: dict[str, Any] | None = None
     if private_ready:
         try:
             with request_metrics.phase("private_preflight"):
@@ -5525,7 +5823,7 @@ def main() -> None:
             if private_ready:
                 try:
                     with request_metrics.phase("pre_scan_tracker"):
-                        _update_active_trades_with_snapshot()
+                        pre_scan_open_orders_snapshot = _update_active_trades_with_snapshot(lightweight=True)
                 except ActiveTradeStateCorrupt as exc:
                     private_ready = False
                     private_checkpoint_state_trusted = False
@@ -5537,7 +5835,9 @@ def main() -> None:
             if private_ready:
                 try:
                     with request_metrics.phase("pre_scan_reconcile"):
-                        reconciliation_ok = reconcile_all_open_positions()
+                        reconciliation_ok = reconcile_all_open_positions(
+                            open_orders_snapshot=pre_scan_open_orders_snapshot
+                        )
                     # A completed reconciliation call may report unresolved exchange
                     # state (private_ready becomes false) but is still safe to retry at
                     # the final checkpoint. Exceptions and earlier preflight failures
@@ -5640,7 +5940,7 @@ def main() -> None:
     research_pending_forward_symbols: set[str] = set()
     if research.RESEARCH_ENABLED:
         try:
-            research_pending_forward_symbols = research.pending_forward_symbols(horizon_hours=24.0)
+            research_pending_forward_symbols = research.pending_forward_symbols(horizon_hours=72.0)
         except Exception as exc:
             log.warning("[RESEARCH_PENDING_SYMBOLS] unable to load pending symbols: %s", exc)
 
@@ -6324,7 +6624,7 @@ def main() -> None:
     for signal in latest_by_symbol.values():
         symbol_key = str(signal["symbol"]).upper()
         bx = get_contract(signal["symbol"])
-        bx_symbol = str((bx or {}).get("symbol", signal["symbol"])).upper()
+        bx_symbol = _display_symbol((bx or {}).get("symbol", signal["symbol"]))
         key = (bx_symbol, signal["type"])
         opposite = (bx_symbol, "SHORT" if signal["type"] == "LONG" else "LONG")
         event_id = str(signal["event_id"])
@@ -6424,7 +6724,7 @@ def main() -> None:
             continue
         log.info(
             "[EXEC_SIGNAL] symbol=%s direction=%s signal_idx=%s signal_time=%s age_bars=%s "
-            "zone=%s zone_low=%s zone_high=%s target_source=%s obstacle=%s tp1=%s tp2=%s tp3=%s event_id=%s",
+            "zone=%s zone_low=%s zone_high=%s target_source=%s obstacle=%s tp1=%s tp2=%s event_id=%s",
             signal.get("symbol"), signal.get("type"), signal.get("idx"), signal.get("time"),
             signal.get("execution_age_bars", 0),
             (signal.get("zone") or {}).get("kind"),
@@ -6432,7 +6732,7 @@ def main() -> None:
             (signal.get("zone") or {}).get("top"),
             (signal.get("target") or {}).get("source"),
             (signal.get("target") or {}).get("obstacle_price"),
-            signal.get("tp1"), signal.get("tp2"), signal.get("tp3"), signal.get("event_id"),
+            signal.get("tp1"), signal.get("tp2"), signal.get("event_id"),
         )
         if not private_ready:
             blocked = _blocked_private_execution_result()
@@ -6506,72 +6806,18 @@ def main() -> None:
                 "telemetry_only": True,
                 "production_gate_applied": False,
             }
-        # Capture decision-time market context after the event claim but before the exchange order.
-        # The attempt id is therefore present in the immutable context record without changing
-        # the existing order/protection semantics. Collection remains fail-open.
-        if ENTRY_CONTEXT_TELEMETRY_ENABLED and research.RESEARCH_ENABLED:
-            try:
-                boundary_ms = _signal_decision_boundary_ts_ms(signal)
-                ctx = fetch_research_market_context(
-                    signal["symbol"], depth_limit=ENTRY_CONTEXT_DEPTH_LEVELS, trades_limit=ENTRY_CONTEXT_TRADES_LIMIT,
-                    timeout_sec=ENTRY_CONTEXT_HTTP_TIMEOUT_SEC,
-                )
-                capture_now_ms = int(time.time() * 1000)
-                capture_start_ms = ctx.get("captured_at_ms")
-                capture_completed_ms = ctx.get("capture_completed_at_ms") or capture_now_ms
-                boundary_iso = pd.Timestamp(boundary_ms, unit="ms", tz="UTC").isoformat() if boundary_ms else None
-                trigger_to_capture = (capture_now_ms - boundary_ms) if boundary_ms else None
-                ctx.update({
-                    "scan_id": scan_id, "event_id": event_id, "attempt_id": attempt_id,
-                    "symbol": signal["symbol"],
-                    # This record contains BingX execution-venue telemetry. Keep
-                    # the venue provider explicit and preserve the analysis/bar
-                    # provider separately; conflating them breaks research provenance.
-                    "provider": "bingx",
-                    "analysis_provider": str(((signal.get("market_snapshot") or {}).get("analysis_provider") or "binance")),
-                    "analysis_source": str(((signal.get("market_snapshot") or {}).get("analysis_source") or "")) or None,
-                    "context_provider": "bingx",
-                    "context_source": "bingx_swap_public",
-                    "source": "pre_execution_entry_context",
-                    "strategy_version": signal.get("strategy_version", _effective_strategy_version()),
-                    "engine_version": ENGINE_VERSION, "code_commit_sha": CODE_COMMIT_SHA,
-                    "decision_boundary_ts": boundary_iso,
-                    "pre_execution_decision_ts": pd.Timestamp(capture_now_ms, unit="ms", tz="UTC").isoformat(),
-                    "context_age_ms_at_order_ready": max(0, capture_now_ms - int(capture_completed_ms)),
-                    "context_lag_ms_from_decision_boundary": trigger_to_capture,
-                    "capture_phase": "PRE_EXECUTION",
-                    "feature_time_semantics": "CAPTURED_PRE_ORDER_NOT_TRIGGER_BOUNDARY",
-                })
-                ctx["persisted"] = bool(research.record_market_context(ctx))
-                signal["pre_execution_market_context"] = ctx
-                _record_entry_decision(
-                    scan_id, signal, "PRE_EXECUTION_CONTEXT", "captured", selection_rank=rank,
-                    attempt_id=attempt_id, execution_status="CONTEXT_CAPTURED", terminal=False,
-                )
-            except Exception as ctx_exc:
-                log.warning("[ENTRY_CONTEXT] %s | collection/persistence failed (fail-open): %s", _display_symbol(signal.get("symbol")), ctx_exc)
-                signal["pre_execution_market_context"] = {
-                    "schema_version": research.RESEARCH_SCHEMA_VERSION, "status": "error",
-                    "capture_phase": "PRE_EXECUTION", "feature_time_semantics": "CAPTURE_FAILED",
-                    "error_type": type(ctx_exc).__name__, "captured_at_ms": None, "persisted": False,
-                    "attempt_id": attempt_id, "event_id": event_id,
-                }
-                _record_entry_decision(
-                    scan_id, signal, "PRE_EXECUTION_CONTEXT", "collection_failed", selection_rank=rank,
-                    attempt_id=attempt_id, execution_status="CONTEXT_COLLECTION_FAILED", terminal=False,
-                )
+        # The local-only pre-entry feature snapshot is written inside
+        # execute_new_position. Optional external context is collected only after
+        # the execution routine has acknowledged and protected the order.
         execution_call_start_ts = pd.Timestamp.now(tz="UTC")
-        pre_ctx = signal.get("pre_execution_market_context")
-        if isinstance(pre_ctx, dict):
-            try:
-                completed_ms = pre_ctx.get("capture_completed_at_ms")
-                if completed_ms is not None:
-                    pre_ctx["context_age_ms_at_execution_call_start"] = max(0, int(execution_call_start_ts.timestamp() * 1000) - int(completed_ms))
-                pre_ctx["execution_call_start_ts"] = execution_call_start_ts.isoformat()
-                signal["pre_execution_market_context"] = pre_ctx
-            except (TypeError, ValueError):
-                pass
         execution = execute_new_position(signal)
+        if isinstance(execution, dict):
+            try:
+                _capture_post_order_ack_telemetry(
+                    signal, execution, scan_id=scan_id, attempt_id=attempt_id, selection_rank=rank,
+                )
+            except Exception as telemetry_exc:
+                log.warning("[POST_ORDER_ACK_TELEMETRY] %s | fail-open: %s", _display_symbol(signal.get("symbol")), telemetry_exc)
         execution_finish_ts = pd.Timestamp.now(tz="UTC")
         execution["attempt_id"] = attempt_id
         execution["execution_call_start_ts"] = execution_call_start_ts.isoformat()
@@ -6638,7 +6884,9 @@ def main() -> None:
             terminal=(True if _is_protected_execution_status(execution) else bool(_is_terminal_execution_failure(execution))),
         )
         if _is_protected_execution_status(execution):
-            bx_position_symbol = str(((execution.get("position") or {}).get("symbol") or signal.get("symbol"))).upper()
+            bx_position_symbol = _display_symbol(
+                (execution.get("position") or {}).get("symbol") or signal.get("symbol")
+            )
             open_keys.add((bx_position_symbol, str(signal.get("type")).upper()))
             _finalize_event_claim(event_id, attempt_id, terminal=True, status=execution_status)
         elif _is_terminal_execution_failure(execution):
@@ -6661,7 +6909,6 @@ def main() -> None:
                 "stop_pct": (signal.get("risk_model") or {}).get("fixed_stop_pct"),
                 "tp1_pct": (signal.get("target") or {}).get("tp1_pct"),
                 "tp2_pct": (signal.get("target") or {}).get("tp2_pct"),
-                "tp3_pct": (signal.get("target") or {}).get("tp3_pct"),
                 "execution_age_minutes": signal.get("execution_age_minutes"),
                 "trigger_to_execution_gate_minutes": signal.get("trigger_to_execution_gate_minutes"),
                 "trigger_to_execution_finish_minutes": execution.get("trigger_to_execution_finish_minutes"),

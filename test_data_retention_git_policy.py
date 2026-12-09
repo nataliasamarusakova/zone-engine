@@ -16,16 +16,9 @@ def test_persistent_runtime_data_is_artifact_backed_and_ephemeral_data_is_ignore
     assert "data/retention_archive/" in lines
 
 
-def test_runbook_documents_artifact_backed_runtime_state_migration():
-    text = Path("DATA_RETENTION_RUNBOOK.md").read_text(encoding="utf-8")
-    assert "zone-engine-runtime-state" in text
-    assert "guarded clean-start" in text
-    assert "trading remains disabled" in text
-    assert "self-verifying runtime-state artifact" in text
-    assert "completed, successful event-engine run" in text
-    assert "Runtime-state artifacts from failed runs are not selected" in text
-    assert "last_uploaded_by_run_id" in text
-    assert "archive-upload and marker-update steps both completed successfully" in text
+def test_distributable_project_omits_operator_markdown_runbooks():
+    # Operator documentation is maintained outside the minimal runtime archive.
+    assert not Path("DATA_RETENTION_RUNBOOK.md").exists()
 
 
 def test_pytest_has_global_repository_data_isolation():

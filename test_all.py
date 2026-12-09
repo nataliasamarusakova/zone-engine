@@ -155,7 +155,6 @@ def test_zone_signal_schema():
             assert s["sl"] > 0
             assert s["tp1"] > 0
             assert s["tp2"] > s["tp1"] if s["type"] == "LONG" else s["tp2"] < s["tp1"]
-            assert s["tp3"] > s["tp2"] if s["type"] == "LONG" else s["tp3"] < s["tp2"]
             assert s["risk_pct"] > 0
         assert s["event_id"].startswith("ZONE_")
         if s["zone"]:
@@ -166,26 +165,30 @@ def test_zone_signal_schema():
 
 def test_fixed_stop_is_exactly_10_percent_from_entry():
     import run_once
-    long_sl, long_tp1, long_tp2, long_tp3 = run_once._protection_geometry_from_fill("LONG", 100.0, 10.0)
-    short_sl, short_tp1, short_tp2, short_tp3 = run_once._protection_geometry_from_fill("SHORT", 100.0, 10.0)
+    long_sl, long_tp1, long_tp2 = run_once._protection_geometry_from_fill("LONG", 100.0, 10.0)
+    short_sl, short_tp1, short_tp2 = run_once._protection_geometry_from_fill("SHORT", 100.0, 10.0)
     assert long_sl == 90.0 and short_sl == 110.0
-    assert (long_tp1, long_tp2, long_tp3) == pytest.approx((103.0, 106.0, 109.0))
-    assert (short_tp1, short_tp2, short_tp3) == pytest.approx((97.0, 94.0, 91.0))
+    assert (long_tp1, long_tp2) == pytest.approx((103.0, 106.0))
+    assert (short_tp1, short_tp2) == pytest.approx((97.0, 94.0))
 
 
 
 
 def test_strategy_snapshot_contains_entry_context_and_exit_rules():
     from event_engine import signals as sig
-    assert sig.STRATEGY_VERSION == "zone-midpoint-v4-5m-visit-no-zone-age-limit-stop10-tp3-tp6-tp9-be-on-tp1"
+    assert sig.STRATEGY_VERSION == (
+        "zone-midpoint-v5-5m-visit-no-zone-age-limit-stop10-"
+        f"tp1-{sig.TP1_PCT:g}-{sig.TP1_FRACTION * 100:g}pct-"
+        f"tp2-{sig.TP2_PCT:g}-{sig.TP2_FRACTION * 100:g}pct-2tp-be-on-tp1"
+    )
     import run_once
     setup = run_once._build_setup({
         "event_id": "ZONE_TEST", "symbol": "TEST-USDT", "type": "LONG",
-        "entry": 100.0, "sl": 90.0, "tp1": 103.0, "tp2": 106.0, "tp3": 109.0, "risk_pct": 10.0,
-        "tp1_rr": 0.3, "tp2_rr": 0.6, "tp3_rr": 0.9, "score": 75.0,
+        "entry": 100.0, "sl": 90.0, "tp1": 103.0, "tp2": 106.0, "risk_pct": 10.0,
+        "tp1_rr": 0.3, "tp2_rr": 0.6, "score": 75.0,
         "strategy": "Demand/Supply Zone First", "strategy_version": sig.STRATEGY_VERSION,
         "trigger": {"zone_entry_rule": "fresh_midpoint_touch", "zone_midpoint": 110.0},
-        "target": {"source": "fixed_entry_percentage", "tp1_pct": 3.0, "tp2_pct": 6.0, "tp3_pct": 9.0, "tp1_close_fraction": 0.50, "tp2_close_fraction": 0.25, "tp3_close_fraction": 0.25, "be_rule": "after_tp1_filled"},
+        "target": {"source": "fixed_entry_percentage", "tp1_pct": 3.0, "tp2_pct": 6.0, "tp1_close_fraction": 0.50, "tp2_close_fraction": 0.50, "be_rule": "after_tp1_filled"},
         "risk_model": {"sl_source": "fixed_percent_from_entry", "fixed_stop_pct": 10.0},
         "entry_bar": {"open": 99.0, "high": 111.0, "low": 98.0, "close": 100.0, "volume": 1000.0},
         "previous_bar": {"close": 120.0},
@@ -196,13 +199,13 @@ def test_strategy_snapshot_contains_entry_context_and_exit_rules():
     assert setup["signal_snapshot"]["trigger"]["zone_entry_rule"] == "fresh_midpoint_touch"
     assert setup["target"]["tp1_pct"] == 3.0
     assert setup["target"]["tp2_pct"] == 6.0
-    assert setup["target"]["tp3_pct"] == 9.0
+    assert setup["target"]["tp2_pct"] == 6.0
+    assert setup["target_price"] == 106.0
     assert setup["tp_levels"] == [
         {"leg": "tp1", "pnl_pct": 3.0, "close_fraction": 0.50, "price": 103.0},
-        {"leg": "tp2", "pnl_pct": 6.0, "close_fraction": 0.25, "price": 106.0},
-        {"leg": "tp3", "pnl_pct": 9.0, "close_fraction": 0.25, "price": 109.0},
+        {"leg": "tp2", "pnl_pct": 6.0, "close_fraction": 0.50, "price": 106.0},
     ]
-    assert setup["planned_weighted_rr"] == pytest.approx(0.525)
+    assert setup["planned_weighted_rr"] == pytest.approx(0.45)
     assert setup["be_rule"] == "after_tp1_filled"
 
 
@@ -856,7 +859,7 @@ def test_open_market_resolves_existing_client_order_before_post(monkeypatch):
     monkeypatch.setattr(bingx, "_set_leverage", lambda *a, **k: True)
     monkeypatch.setattr(bingx, "position_side_param", lambda *a, **k: "LONG")
     monkeypatch.setattr(bingx, "get_order", lambda *a, **k: {
-        "status": "ok", "symbol": "TESTUSDT", "side": "BUY", "order_type": "MARKET",
+        "status": "ok", "symbol": "TEST-USDT", "side": "BUY", "order_type": "MARKET",
         "position_side": "LONG", "order_status": "NEW", "order_id": "321", "client_order_id": k["client_order_id"],
     })
     monkeypatch.setattr(bingx, "_request", lambda *a, **k: pytest.fail("MARKET POST must not happen when clientOrderId already exists"))
@@ -864,6 +867,8 @@ def test_open_market_resolves_existing_client_order_before_post(monkeypatch):
     assert out["status"] == "entry_pending"
     assert out["order_status"] == "NEW"
     assert out["idempotency"] == "existing_client_order_resolved_before_post"
+    assert out["contract_multiplier"] == 1
+    assert out["quantity_unit"] == "COIN"
 
 
 def test_open_market_transport_error_reconciles_client_order_without_repost(monkeypatch):
@@ -936,13 +941,13 @@ def test_binance_parser_rejects_invalid_ohlc(monkeypatch):
     assert rows == []
 
 
-def test_tp_constants_are_three_target_50_25_25_plan():
-    from event_engine.signals import TP1_FRACTION, TP2_FRACTION, TP3_FRACTION, TP1_PCT, TP2_PCT, TP3_PCT
-    assert (TP1_PCT, TP2_PCT, TP3_PCT) == (3.0, 6.0, 9.0)
-    assert (TP1_FRACTION, TP2_FRACTION, TP3_FRACTION) == (0.50, 0.25, 0.25)
-    assert TP1_FRACTION + TP2_FRACTION + TP3_FRACTION == pytest.approx(1.0)
+def test_tp_constants_are_env_configurable_two_target_50_50_plan():
+    from event_engine.signals import TP1_FRACTION, TP2_FRACTION, TP1_PCT, TP2_PCT
+    assert (TP1_PCT, TP2_PCT) == (3.0, 6.0)
+    assert (TP1_FRACTION, TP2_FRACTION) == (0.50, 0.50)
+    assert TP1_FRACTION + TP2_FRACTION == pytest.approx(1.0)
     from event_engine.bingx import NEW_ENTRY_TP_CLOSE_FRACTIONS
-    assert NEW_ENTRY_TP_CLOSE_FRACTIONS == pytest.approx((TP1_FRACTION, TP2_FRACTION, TP3_FRACTION))
+    assert NEW_ENTRY_TP_CLOSE_FRACTIONS == pytest.approx((TP1_FRACTION, TP2_FRACTION))
 
 
 def test_alma_parameters_match_ajay_r541_defaults():
@@ -978,10 +983,10 @@ def test_target_levels_stop_and_ordering_from_nearest_obstacle():
     long = _targets_from_nearest_obstacle("LONG", 100.0, 95.0, 2.0, {"price": 110.0, "source": "supply_zone"})
     short = _targets_from_nearest_obstacle("SHORT", 100.0, 105.0, 2.0, {"price": 90.0, "source": "demand_zone"})
     assert long is not None and short is not None
-    assert 100.0 < long["tp1"] < long["tp2"] < long["tp3"]
-    assert 90.0 < short["tp3"] < short["tp2"] < short["tp1"] < 100.0
-    assert long["tp1_rr"] < long["tp2_rr"] < long["tp3_rr"]
-    assert short["tp1_rr"] < short["tp2_rr"] < short["tp3_rr"]
+    assert 100.0 < long["tp1"] < long["tp2"]
+    assert 90.0 < short["tp2"] < short["tp1"] < 100.0
+    assert long["tp1_rr"] < long["tp2_rr"]
+    assert short["tp1_rr"] < short["tp2_rr"]
 
 def test_zone_only_latest_bar_check_never_reads_pine_direction():
     import run_once
@@ -1021,17 +1026,17 @@ def test_telegram_uses_zone_only_label_and_dynamic_rr_values():
     from event_engine.telegram import format_signal
     msg = format_signal({
         "type": "LONG", "symbol": "TEST-USDT", "entry": 100.0, "sl": 95.0,
-        "tp1": 103.0, "tp2": 106.0, "tp3": 109.0,
-        "tp1_rr": 0.3, "tp2_rr": 0.6, "tp3_rr": 0.9, "risk_pct": 10.0,
+        "tp1": 103.0, "tp2": 106.0,
+        "tp1_rr": 0.3, "tp2_rr": 0.6, "risk_pct": 10.0,
         "zone": {"kind": "DEMAND", "btm": 94.0, "top": 99.0, "poi": 96.5, "age_bars": 1, "impulse_atr": 2.0},
-        "target": {"tp1_pct": 3.0, "tp2_pct": 6.0, "tp3_pct": 9.0, "tp1_close_fraction": 0.5, "tp2_close_fraction": 0.25, "tp3_close_fraction": 0.25},
+        "target": {"tp1_pct": 3.0, "tp2_pct": 6.0, "tp1_close_fraction": 0.5, "tp2_close_fraction": 0.5},
         "confirmation": {},
     })
     assert "Demand/Supply Zone First" not in msg
     assert "Ajay R5.41 · ALMA" not in msg
     assert "(3% / 0.3R / 50%)" in msg
-    assert "(6% / 0.6R / 25%)" in msg
-    assert "TP3: <code>109 (9% / 0.9R / 25%)</code>" in msg
+    assert "(6% / 0.6R / 50%)" in msg
+    assert "TP3" not in msg
     assert "Candle body / ATR" not in msg
     assert "<b>ZONE</b>" not in msg
 
@@ -1040,11 +1045,11 @@ def test_telegram_formats_live_entry_with_compact_prices_and_zone_counts():
     from event_engine.telegram import format_signal
     msg = format_signal({
         "type": "SHORT", "symbol": "ONDO-USDT", "entry": 0.3537, "sl": 0.38907,
-        "tp1": 0.343089, "tp2": 0.332478, "tp3": 0.321867,
-        "tp1_rr": 0.3, "tp2_rr": 0.6, "tp3_rr": 0.9, "risk_pct": 10.0,
+        "tp1": 0.343089, "tp2": 0.332478,
+        "tp1_rr": 0.3, "tp2_rr": 0.6, "risk_pct": 10.0,
         "zone": {"kind": "SUPPLY", "btm": 0.3547808259709935, "top": 0.3559, "poi": 0.35534041298549673, "age_bars": 10},
         "zone_counts": {"demand": 5, "supply": 1},
-        "target": {"tp1_pct": 3.0, "tp2_pct": 6.0, "tp3_pct": 9.0, "tp1_close_fraction": 0.5, "tp2_close_fraction": 0.25, "tp3_close_fraction": 0.25},
+        "target": {"tp1_pct": 3.0, "tp2_pct": 6.0, "tp1_close_fraction": 0.5, "tp2_close_fraction": 0.5},
         "confirmation": {"volume_ratio": 0.14405361643357992},
     })
     assert "ONDOUSDT" in msg
@@ -1054,8 +1059,8 @@ def test_telegram_formats_live_entry_with_compact_prices_and_zone_counts():
     assert "Bottom:" not in msg
     assert "POI:" not in msg
     assert "(3% / 0.3R / 50%)" in msg
-    assert "(6% / 0.6R / 25%)" in msg
-    assert "(9% / 0.9R / 25%)" in msg
+    assert "(6% / 0.6R / 50%)" in msg
+    assert "TP3" not in msg
     assert "Risk: <code>10%</code>" in msg
 
 
@@ -1473,7 +1478,7 @@ def test_production_zones_only_keeps_5m_execution_signal_identical(monkeypatch):
     assert production_signal == baseline_signal
 
 
-def test_targets_are_fixed_3pct_6pct_and_9pct_from_entry():
+def test_targets_are_fixed_two_percentages_from_entry():
     from event_engine import signals as sig
 
     obstacle = {"price": 108.0, "source": "supply_zone"}
@@ -1483,24 +1488,21 @@ def test_targets_are_fixed_3pct_6pct_and_9pct_from_entry():
     assert out["obstacle_price"] == 108.0
     assert out["tp1"] == 103.0
     assert out["tp2"] == 106.0
-    assert out["tp3"] == 109.0
     assert out["tp1_rr"] == 0.3
     assert out["tp2_rr"] == 0.6
-    assert out["tp3_rr"] == 0.9
 
     obstacle = {"price": 92.0, "source": "demand_zone"}
     out = sig._targets_from_nearest_obstacle("SHORT", 100.0, 110.0, 1.0, obstacle)
     assert out is not None
     assert out["tp1"] == 97.0
     assert out["tp2"] == 94.0
-    assert out["tp3"] == 91.0
 
 
-def test_post_fill_targets_are_exact_3pct_6pct_and_9pct_from_actual_fill():
+def test_post_fill_targets_are_exact_two_tp_percentages_from_actual_fill():
     import run_once
     signal = {
         "type": "LONG",
-        "entry": 100.0, "sl": 90.0, "tp1": 103.0, "tp2": 106.0, "tp3": 109.0, "risk_pct": 10.0,
+        "entry": 100.0, "sl": 90.0, "tp1": 103.0, "tp2": 106.0, "risk_pct": 10.0,
         "atr": 2.0,
         "zone": {"btm": 98.0, "top": 102.0},
         "target": {"obstacle_price": 103.0, "source": "nearest_opposing_structure"},
@@ -1510,10 +1512,8 @@ def test_post_fill_targets_are_exact_3pct_6pct_and_9pct_from_actual_fill():
     assert out["sl"] == 180.0
     assert out["tp1"] == 206.0
     assert out["tp2"] == 212.0
-    assert out["tp3"] == 218.0
     assert abs(out["tp1_rr"] - 0.3) < 1e-9
     assert abs(out["tp2_rr"] - 0.6) < 1e-9
-    assert abs(out["tp3_rr"] - 0.9) < 1e-9
 
 
 def test_latest_signal_selection_prefers_newest_bar_over_score():
@@ -1776,7 +1776,7 @@ def test_5m_zone_diagnostics_formatter_never_raises_with_percent_literals(monkey
         "last_processed_after": "2026-09-17T10:05:00+00:00",
         "latest_closed_5m_ts": "2026-09-17T10:05:00+00:00",
         "zones": {
-            "DEMAND:0:110.000000000000:100.000000000000": {
+            "DEMAND:START:0": {
                 "kind": "DEMAND", "start_idx": 0, "top": 110.0, "bottom": 100.0,
                 "midpoint": 105.0, "width": 10.0, "state_after": "LOCKED",
                 "window_bars_in_zone": 1, "window_zone_touches": 1,
@@ -1791,10 +1791,10 @@ def test_5m_zone_diagnostics_formatter_never_raises_with_percent_literals(monkey
             }
         },
         "touch_events": [],
-        "decision": {"status": "SIGNAL_CREATED", "zone_key": "DEMAND:0:110.000000000000:100.000000000000", "direction": "LONG", "reason": "signal_created", "timestamp": "2026-09-17T10:05:00+00:00"},
+        "decision": {"status": "SIGNAL_CREATED", "zone_key": "DEMAND:START:0", "direction": "LONG", "reason": "signal_created", "timestamp": "2026-09-17T10:05:00+00:00"},
     }
     state = {"zones": {
-        "DEMAND:0:110.000000000000:100.000000000000": {
+        "DEMAND:START:0": {
             "state": "LOCKED", "visit_id": "VISIT-1", "first_touch_ts": "2026-09-17T10:05:00+00:00",
             "last_touch_ts": "2026-09-17T10:05:00+00:00", "touch_count": 1, "lock_reason": "zone_touch",
             "trigger_event_id": "EVT-1", "pending_signal": None,
@@ -1935,14 +1935,24 @@ def test_directional_candle_filter():
     assert sig.REQUIRE_DIRECTIONAL_CANDLE is False
 
 
-def test_server_time_offset_function_exists():
+def test_server_time_offset_function_exists(monkeypatch):
     from event_engine import bingx
     class R:
-        headers = {"Date": "Wed, 02 Sep 2026 19:00:00 GMT"}
+        def json(self):
+            return {"code": 0, "data": {"serverTime": int(time.time() * 1000) + 125}}
+    class Session:
+        def request(self, **kwargs):
+            return R()
+    monkeypatch.setattr(bingx, "_get_fast_session", lambda: Session())
+    monkeypatch.setattr(bingx, "_base_urls", lambda: ["https://example.invalid"])
+    monkeypatch.setattr(bingx, "timed_request", lambda *a, **k: Session().request(**k))
     old = bingx.SERVER_TIME_OFFSET_MS
-    assert bingx._update_server_time_offset(R()) is True
-    assert isinstance(bingx.SERVER_TIME_OFFSET_MS, int)
-    bingx.SERVER_TIME_OFFSET_MS = old
+    try:
+        assert bingx._update_server_time_offset() is True
+        assert isinstance(bingx.SERVER_TIME_OFFSET_MS, int)
+        assert 50 <= bingx.SERVER_TIME_OFFSET_MS <= 250
+    finally:
+        bingx.SERVER_TIME_OFFSET_MS = old
 
 
 def test_zone_entry_filters_are_configured_safely():
@@ -2029,12 +2039,12 @@ def test_tracker_close_once_is_idempotent(tmp_path, monkeypatch):
     assert len(rows) == 1
 
 
-def test_open_market_blocks_three_tp_min_quantity_before_order(monkeypatch):
+def test_open_market_blocks_two_tp_min_quantity_before_order(monkeypatch):
     from event_engine import bingx
     # Set the sizing inputs explicitly to exercise the low-leverage/minimum-TP
     # guard independent of the workflow's production leverage setting.
-    monkeypatch.setenv("BINGX_MARGIN_USDT", "6.67")
-    monkeypatch.setattr(bingx, "MARGIN_USDT", 6.67)
+    monkeypatch.setenv("BINGX_MARGIN_USDT", "3.34")
+    monkeypatch.setattr(bingx, "MARGIN_USDT", 3.34)
     monkeypatch.setattr(bingx, "LEVERAGE", 3)
     monkeypatch.setattr(bingx, "MAX_LEVERAGE", 3)
     monkeypatch.setattr(bingx, "get_order", lambda *args, **kwargs: {"status": "not_found"})
@@ -2053,10 +2063,10 @@ def test_open_market_blocks_three_tp_min_quantity_before_order(monkeypatch):
     monkeypatch.setattr(bingx, "position_side_param", lambda *args, **kwargs: "LONG")
     out = bingx.open_market("BNB-USDT", "LONG", 1000.0, "EVT_TEST")
     assert out["status"] == "skipped_tp_min_qty"
-    assert out["qty"] == pytest.approx(0.02)  # enough for 2 x minQty, not for 3.
-    assert out["required_tp_leg_count"] == 3
-    assert out["required_tp_qty"] == pytest.approx(0.04)
-    assert out["reason"] == "tp_three_leg_min_quantity"
+    assert out["qty"] == pytest.approx(0.01)  # cannot split into two executable 0.01 legs.
+    assert out["required_tp_leg_count"] == 2
+    assert out["required_tp_qty"] == pytest.approx(0.02)
+    assert out["reason"] == "tp_plan_min_quantity"
 
 
 
@@ -2411,9 +2421,9 @@ def test_position_keys_normalizes_one_way_both_by_position_amount():
         {"symbol": "DDD-USDT", "positionSide": "LONG", "positionAmt": "1"},
     ]
     assert run_once._position_keys(positions) == {
-        ("AAA-USDT", "LONG"),
-        ("BBB-USDT", "SHORT"),
-        ("DDD-USDT", "LONG"),
+        ("AAAUSDT", "LONG"),
+        ("BBBUSDT", "SHORT"),
+        ("DDDUSDT", "LONG"),
     }
 
 
@@ -2453,7 +2463,7 @@ def test_reconcile_recovers_original_filled_tp_and_defers_tp_recreation(monkeypa
         }
     monkeypatch.setattr(run_once, "get_order", fake_get_order)
     monkeypatch.setattr(run_once, "merge_reconciled_tp_orders", lambda event_id, orders: recovered.extend(orders) or True)
-    monkeypatch.setattr(run_once, "ensure_directional_protection", lambda symbol, side, avg, qty, risk, levels, trade_id=None: (
+    monkeypatch.setattr(run_once, "ensure_directional_protection", lambda symbol, side, avg, qty, risk, levels, trade_id=None, **kwargs: (
         protection_calls.append({"qty": qty, "levels": levels}) or
         {"status": "PROTECTED", "tp_orders": [], "sl_result": {"order_id": "SL_REPAIRED"}, "effective_tp_levels": []}
     ))
@@ -2495,7 +2505,7 @@ def test_reconcile_persists_tp_recovery_gate_across_cycles(monkeypatch):
         return {"status": "ok", "order_id": order_id, "order_status": "NEW", "executed_qty": 0.0, "avg_price": 0.0}
     monkeypatch.setattr(run_once, "get_order", fake_get_order)
     monkeypatch.setattr(run_once, "merge_reconciled_tp_orders", lambda event_id, orders: True)
-    monkeypatch.setattr(run_once, "ensure_directional_protection", lambda symbol, side, avg, qty, risk, levels, trade_id=None: (
+    monkeypatch.setattr(run_once, "ensure_directional_protection", lambda symbol, side, avg, qty, risk, levels, trade_id=None, **kwargs: (
         protection_calls.append({"qty": qty, "levels": levels}) or
         {"status": "PROTECTED", "tp_orders": [], "sl_result": {"order_id": "SL_REPAIRED"}, "effective_tp_levels": []}
     ))
@@ -2991,7 +3001,9 @@ def test_tracker_sends_and_records_tp_notification(monkeypatch, tmp_path):
         {"status": "found", "positionAmt": 0.5, "avgPrice": 100.0},
     ])
     monkeypatch.setattr(tracker, "get_position_directional", lambda *a, **k: next(states))
-    monkeypatch.setattr(tracker, "fetch_klines", lambda *a, **k: [])
+    monkeypatch.setattr(tracker, "fetch_klines", lambda *a, **k: pytest.fail("pre-scan must defer contract candles"))
+    monkeypatch.setattr(tracker, "fetch_mark_price_klines", lambda *a, **k: pytest.fail("pre-scan must defer MARK_PRICE candles"))
+    monkeypatch.setattr(tracker, "get_fill_orders", lambda *a, **k: pytest.fail("pre-scan must defer fillHistory"))
     monkeypatch.setattr(tracker, "get_order", lambda *a, **k: {
         "status": "ok", "order_status": "FILLED", "executed_qty": 0.5,
         "avg_price": 102.0, "order_id": "TP1",
@@ -3003,7 +3015,7 @@ def test_tracker_sends_and_records_tp_notification(monkeypatch, tmp_path):
     })
     sent = []
     monkeypatch.setattr(tracker, "send_tg", lambda text: sent.append(text) or True)
-    tracker.update_active_trades()
+    tracker.update_active_trades(capture_metrics=False, enrich_fill_history=False)
     assert sent and "tp1" in sent[0].lower()
     actions = [json.loads(x) for x in (tmp_path / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
     assert actions[-1]["action"] == "TP_HIT"
@@ -3167,6 +3179,7 @@ def test_be_failure_keeps_verified_old_sl_without_duplicate_restore(monkeypatch)
         {"status": "ok", "sl_orders": [{"orderId": "OLD1", "type": "STOP_MARKET", "stopPrice": "99", "origQty": "1", "clientOrderId": "EVT_OLD_SL", "side":"SELL", "positionSide":"LONG"}], "tp_orders": []},
     ])
     monkeypatch.setattr(tracker, "get_open_protection_directional", lambda *a, **k: next(protection_states))
+    monkeypatch.setattr(tracker, "_current_close_price", lambda symbol: 98.0)
     monkeypatch.setattr(tracker, "_request", lambda method, path, params: calls.append((method, params)) or {"code": 99, "msg": "BE rejected"})
     monkeypatch.setattr(tracker, "_emergency_close_after_be_failure", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not emergency-close while old SL is verified")))
     monkeypatch.setattr(tracker, "send_tg", lambda *a, **k: True)
@@ -3358,6 +3371,10 @@ def test_be_verification_polls_after_eventual_consistency(monkeypatch):
 
 def test_be_failure_accepts_full_size_old_sl_for_residual_position(monkeypatch):
     from event_engine import tracker, bingx
+    # This unit test exercises the verified-old-SL decision, not market-data I/O.
+    # Keep it hermetic rather than relying on a warmed global contract cache or
+    # allowing fetch_klines to reach the public/VST network.
+    monkeypatch.setattr(tracker, "_current_close_price", lambda symbol: None)
     monkeypatch.setattr(bingx, "position_side_param", lambda direction: direction)
     monkeypatch.setattr(tracker, "to_bx_symbol", lambda s: s)
     monkeypatch.setattr(tracker, "get_contract", lambda s: {"quantityPrecision": 3, "pricePrecision": 2})
@@ -3591,14 +3608,14 @@ def test_get_execution_quote_accepts_current_nested_bookticker_envelope(monkeypa
     assert calls == [bingx.BOOK_TICKER_PATH]
 
 
-def test_get_execution_quote_falls_back_from_bookticker_to_ticker(monkeypatch):
+def test_get_execution_quote_skips_24h_ticker_and_falls_back_to_timestamped_depth(monkeypatch):
     from event_engine import bingx
     calls = []
     now_ms = int(time.time() * 1000)
     monkeypatch.setattr(bingx, "to_bx_symbol", lambda symbol: symbol)
     responses = [
         {"code": 0, "data": {"symbol": "FLOKI-USDT", "bidPrice": "0", "askPrice": "0"}},
-        {"code": 0, "data": [{"symbol": "FLOKI-USDT", "bidPrice": "0.00002460", "askPrice": "0.00002461", "time": now_ms - 250}]},
+        {"code": 0, "data": {"bids": [["0.00002460", "100"]], "asks": [["0.00002461", "100"]], "T": now_ms - 250}},
     ]
     def fake_request(method, path, params, signed=True, **kwargs):
         calls.append(path)
@@ -3607,10 +3624,10 @@ def test_get_execution_quote_falls_back_from_bookticker_to_ticker(monkeypatch):
     monkeypatch.setenv("BINGX_BOOK_TICKER_MIN_INTERVAL_SEC", "0")
     out = bingx.get_execution_quote("FLOKI-USDT")
     assert out["status"] == "ok"
-    assert out["quote_source"] == "ticker"
+    assert out["quote_source"] == "depth"
     assert out["bid"] == 0.00002460
     assert out["ask"] == 0.00002461
-    assert calls == [bingx.BOOK_TICKER_PATH, bingx.TICKER_PATH]
+    assert calls == [bingx.BOOK_TICKER_PATH, bingx.DEPTH_PATH]
 
 
 def test_get_execution_quote_falls_back_to_depth(monkeypatch):
@@ -3619,7 +3636,6 @@ def test_get_execution_quote_falls_back_to_depth(monkeypatch):
     now_ms = int(time.time() * 1000)
     monkeypatch.setattr(bingx, "to_bx_symbol", lambda symbol: symbol)
     responses = [
-        {"code": 0, "data": {"symbol": "S-USDT", "bidPrice": "0", "askPrice": "0"}},
         {"code": 0, "data": {"symbol": "S-USDT", "bidPrice": "0", "askPrice": "0"}},
         {"code": 0, "data": {"bids": [["0.02690", "10"]], "asks": [["0.02691", "11"]], "T": now_ms - 250}},
     ]
@@ -3633,7 +3649,7 @@ def test_get_execution_quote_falls_back_to_depth(monkeypatch):
     assert out["quote_source"] == "depth"
     assert out["bid"] == 0.02690
     assert out["ask"] == 0.02691
-    assert calls == [bingx.BOOK_TICKER_PATH, bingx.TICKER_PATH, bingx.DEPTH_PATH]
+    assert calls == [bingx.BOOK_TICKER_PATH, bingx.DEPTH_PATH]
 
 
 def test_get_execution_quote_blocks_when_all_bingx_sources_invalid(monkeypatch):
@@ -3645,8 +3661,8 @@ def test_get_execution_quote_blocks_when_all_bingx_sources_invalid(monkeypatch):
     monkeypatch.setenv("BINGX_BOOK_TICKER_MIN_INTERVAL_SEC", "0")
     out = bingx.get_execution_quote("TEST-USDT")
     assert out["status"] == "error"
-    assert "bookTicker->ticker->depth" in out["error"]
-    assert out["quote_sources_attempted"] == ["bookTicker", "ticker", "depth"]
+    assert "bookTicker->depth" in out["error"]
+    assert out["quote_sources_attempted"] == ["bookTicker", "depth"]
 
 
 def test_event_execution_claim_is_idempotent_after_terminal_finalize():
@@ -3741,7 +3757,7 @@ def test_5m_zone_visit_locks_after_midpoint_touch_and_does_not_retrigger_in_chop
     assert len(signals) == 1
     assert signals[0]["trigger_timeframe"] == "5m"
     assert signals[0]["entry"] == 105.0
-    assert state["zones"]["DEMAND:0:110.000000000000:100.000000000000"]["state"] == "LOCKED"
+    assert state["zones"]["DEMAND:START:0"]["state"] == "LOCKED"
 
 
 def test_5m_zone_visit_rearms_only_after_closed_bar_exits_far_edge_then_allows_new_touch(monkeypatch):
@@ -3772,7 +3788,7 @@ def test_5m_zone_visit_rearms_only_after_closed_bar_exits_far_edge_then_allows_n
     signals, state, _ = _process_5m_zone_visits("TEST-USDT", bars, [zone], [], df1h, None, set(), set())
     assert len(signals) == 2
     assert signals[0]["trigger_bar_time"] != signals[1]["trigger_bar_time"]
-    assert state["zones"]["DEMAND:0:110.000000000000:100.000000000000"]["state"] == "LOCKED"
+    assert state["zones"]["DEMAND:START:0"]["state"] == "LOCKED"
 
 
 def test_5m_zone_mode_locks_first_zone_touch_and_ignores_later_chop(monkeypatch):
@@ -3799,7 +3815,7 @@ def test_5m_zone_mode_locks_first_zone_touch_and_ignores_later_chop(monkeypatch)
         "timestamp": now-pd.Timedelta(hours=12-i), "open":100, "high":111, "low":99, "close":105, "volume":100, "atr50":2.0
     } for i in range(12)])
     sigs, state, _ = _process_5m_zone_visits("TEST-USDT", bars, [zone], [], df1h, None, set(), set())
-    key = "DEMAND:0:110.000000000000:100.000000000000"
+    key = "DEMAND:START:0"
     assert len(sigs) == 1
     assert sigs[0]["trigger"]["type"] == "ZONE_TOUCH_5M"
     assert sigs[0]["trigger"]["midpoint_touched_diagnostic"] is False
@@ -3831,7 +3847,7 @@ def test_5m_first_processed_bar_is_not_suppressed_by_unprocessed_history_touch(m
     assert len(sigs) == 1
     assert sigs[0]["trigger"]["type"] == "ZONE_TOUCH_5M"
     assert sigs[0]["trigger_bar_time"] == pd.Timestamp(bars[1]["timestamp"], unit="ms", tz="UTC").isoformat()
-    assert state["zones"]["DEMAND:0:110.000000000000:100.000000000000"]["state"] == "LOCKED"
+    assert state["zones"]["DEMAND:START:0"]["state"] == "LOCKED"
 
 
 def test_5m_pending_event_is_reused_for_retry_without_new_event_id(monkeypatch):
@@ -3903,7 +3919,7 @@ def test_5m_prior_closed_bar_touch_remains_actionable_when_current_bar_no_longer
     signals, state, _ = _process_5m_zone_visits("TEST-USDT", bars, [zone], [], df1h, None, set(), set())
     assert len(signals) == 1
     assert signals[0]["trigger_bar_time"] == pd.Timestamp(bars[0]["timestamp"], unit="ms", tz="UTC").isoformat()
-    assert state["zones"]["DEMAND:0:110.000000000000:100.000000000000"]["state"] == "LOCKED"
+    assert state["zones"]["DEMAND:START:0"]["state"] == "LOCKED"
 
 
 def test_5m_rearm_bar_that_also_crosses_midpoint_does_not_create_same_bar_reentry(monkeypatch):
@@ -3925,7 +3941,7 @@ def test_5m_rearm_bar_that_also_crosses_midpoint_does_not_create_same_bar_reentr
     sigs, state, _ = _process_5m_zone_visits("TEST-USDT", bars, [zone], [], df1h, None, set(), set())
     assert len(sigs) == 1
     assert sigs[0]["trigger_bar_time"] == pd.Timestamp(bars[0]["timestamp"], unit="ms", tz="UTC").isoformat()
-    zone_state = state["zones"]["DEMAND:0:110.000000000000:100.000000000000"]
+    zone_state = state["zones"]["DEMAND:START:0"]
     # The same-visit block after a re-arm must always restore visit metadata;
     # the later confirmed excursion outside the zone can therefore re-arm it.
     assert zone_state["state"] == "ARMED"
@@ -3952,7 +3968,7 @@ def test_5m_touch_freshness_uses_trigger_close_not_open(monkeypatch):
         "timestamp": floored_now - pd.Timedelta(hours=12-i),
         "open": 100, "high": 111, "low": 99, "close": 105, "volume": 100, "atr50": 2.0,
     } for i in range(12)])
-    zone_key = "DEMAND:0:110.000000000000:100.000000000000"
+    zone_key = "DEMAND:START:0"
     prior_state = {"zones": {zone_key: {"state": "ARMED", "visit_id": None, "touch_count": 0}}}
 
     signals, state, _ = _process_5m_zone_visits("TEST-USDT", bars, [zone], [], df1h, prior_state, set(), set())
@@ -3972,7 +3988,7 @@ def test_5m_stale_touch_does_not_lock_zone(monkeypatch):
     zone = {"start": 0, "top": 110.0, "btm": 100.0, "poi": 105.0}
     bars = [{"timestamp": int(t0.timestamp()*1000), "open":108, "high":109, "low":104, "close":106, "volume":10}]
     df1h = pd.DataFrame([{"timestamp": now-pd.Timedelta(hours=12-i), "open":100, "high":111, "low":99, "close":105, "volume":100, "atr50":2.0} for i in range(12)])
-    zone_key = "DEMAND:0:110.000000000000:100.000000000000"
+    zone_key = "DEMAND:START:0"
     prior_state = {"zones": {zone_key: {"state": "ARMED", "visit_id": "OLD_VISIT", "first_touch_ts": "2026-09-01T00:00:00+00:00", "last_touch_ts": "2026-09-01T00:00:00+00:00", "touch_count": 5}}}
     sigs, state, _ = _process_5m_zone_visits("TEST-USDT", bars, [zone], [], df1h, prior_state, set(), set())
     zs = state["zones"][zone_key]
@@ -4041,7 +4057,7 @@ def test_5m_zone_diagnostics_capture_window_and_processed_reasons(monkeypatch):
     df1h = pd.DataFrame([{"timestamp": now-pd.Timedelta(hours=12-i), "open":100, "high":111, "low":99, "close":105, "volume":100, "atr50":2.0} for i in range(12)])
     diagnostics = {"current_1h_idx": len(df1h)-1}
     sigs, state, _ = _process_5m_zone_visits("TEST-USDT", bars, [zone], [], df1h, None, set(), set(), diagnostics=diagnostics)
-    key = "DEMAND:0:110.000000000000:100.000000000000"
+    key = "DEMAND:START:0"
     assert diagnostics["bars_received"] == len(bars)
     assert diagnostics["bars_closed"] == len(bars)
     assert diagnostics["processed_bars"] >= 1
@@ -4132,6 +4148,7 @@ def test_prepare_protection_capacity_cleans_stale_engine_orders(monkeypatch):
     ])
     monkeypatch.setattr(bingx, "get_open_protection_directional", lambda *a, **k: next(states))
     monkeypatch.setattr(bingx, "cancel_order", lambda *a, **k: {"code": 0})
+    monkeypatch.setattr(bingx, "get_all_open_orders", lambda **kwargs: [])
     result = bingx.prepare_protection_capacity("TEST-USDT", "LONG")
     assert result["status"] == "ready"
     assert result["cancelled_order_ids"] == ["1", "2"]
@@ -4674,12 +4691,12 @@ def test_get_execution_quote_rejects_stale_bookticker_and_uses_fresh_timestamped
     monkeypatch.setenv("BINGX_BOOK_TICKER_MIN_INTERVAL_SEC", "0")
     responses = [
         {"code": 0, "data": {"symbol": "AAA-USDT", "bidPrice": "100", "askPrice": "101", "time": now_ms - 5000}},
-        {"code": 0, "data": {"symbol": "AAA-USDT", "bidPrice": "100.1", "askPrice": "100.2", "time": now_ms - 500}},
+        {"code": 0, "data": {"bids": [["100.1", "10"]], "asks": [["100.2", "10"]], "T": now_ms - 500}},
     ]
     monkeypatch.setattr(bingx, "_request", lambda *a, **k: responses.pop(0))
     out = bingx.get_execution_quote("AAA-USDT")
     assert out["status"] == "ok"
-    assert out["quote_source"] == "ticker"
+    assert out["quote_source"] == "depth"
     assert out["execution_reference_quality"] == "EXCHANGE_TIME_VERIFIED"
     assert out["quote_exchange_age_sec"] == pytest.approx(0.5)
 
@@ -4908,9 +4925,9 @@ def test_execute_new_position_persists_protection_timings_in_registered_snapshot
     assert snapshot["protection_finished_ts"]
     assert snapshot["protection_seconds"] is not None
     persisted_levels = registered["setup"]["tp_levels"]
-    assert [x["leg"] for x in persisted_levels] == ["tp1", "tp2", "tp3"]
-    assert [x["close_fraction"] for x in persisted_levels] == pytest.approx([0.50, 0.25, 0.25])
-    assert registered["setup"]["planned_weighted_rr"] == pytest.approx(0.525)
+    assert [x["leg"] for x in persisted_levels] == ["tp1", "tp2"]
+    assert [x["close_fraction"] for x in persisted_levels] == pytest.approx([0.50, 0.50])
+    assert registered["setup"]["planned_weighted_rr"] == pytest.approx(0.45)
 
 
 def test_get_fill_orders_raises_on_exchange_error(monkeypatch):
@@ -4944,7 +4961,11 @@ def test_get_fill_orders_parses_single_fill_object_payload_in_coin_units(monkeyp
         }
     monkeypatch.setattr(bingx, "_request", fake_request)
     rows = bingx.get_fill_orders("AAA-USDT", 100, 200)
-    assert captured["args"][2]["tradingUnit"] == "COIN"
+    assert captured["args"][1] == bingx.FILL_HISTORY_PATH
+    assert captured["args"][2]["symbol"] == "AAA-USDT"
+    assert captured["args"][2]["pageIndex"] == 1
+    assert captured["args"][2]["pageSize"] == 1000
+    assert "currency" not in captured["args"][2]
     assert len(rows) == 1
     assert rows[0]["trade_id"] == "T-1"
     assert rows[0]["order_id"] == "O-1"
@@ -5963,7 +5984,7 @@ def test_stale_pending_5m_signal_releases_zone_visit(monkeypatch):
 
     monkeypatch.setattr(run_once, "MAX_5M_TRIGGER_AGE_MINUTES", 5.0)
     now = pd.Timestamp.now(tz="UTC")
-    zone_key = "DEMAND:0:110.000000000000:100.000000000000"
+    zone_key = "DEMAND:START:0"
     pending = {
         "event_id": "EVT_STALE_PENDING", "symbol": "TEST-USDT", "type": "LONG",
         "entry": 105.0, "trigger_bar_time": (now - pd.Timedelta(hours=2)).isoformat(),
@@ -6765,12 +6786,12 @@ def test_5m_stale_touch_does_not_suppress_next_fresh_touch(monkeypatch):
         "TEST-USDT", bars, [zone], [], df1h, None, set(), set(), diagnostics=diagnostics
     )
 
-    assert diagnostics["zones"]["DEMAND:0:110.000000000000:100.000000000000"]["stale_touches"] == 1
+    assert diagnostics["zones"]["DEMAND:START:0"]["stale_touches"] == 1
     assert len(signals) == 1
     assert signals[0]["trigger_bar_time"] == pd.Timestamp(
         bars[1]["timestamp"], unit="ms", tz="UTC"
     ).isoformat()
-    zone_state = state["zones"]["DEMAND:0:110.000000000000:100.000000000000"]
+    zone_state = state["zones"]["DEMAND:START:0"]
     assert zone_state["state"] == "LOCKED"
     assert zone_state["trigger_event_id"] == signals[0]["event_id"]
 
@@ -6925,7 +6946,7 @@ def test_reconcile_partial_tp_fill_preserves_original_per_leg_remaining_quantiti
     monkeypatch.setattr(run_once, "get_positions", lambda **kwargs: [
         {"symbol": "AAA-USDT", "positionSide": "LONG", "positionAmt": "0.7", "avgPrice": "100"},
     ])
-    monkeypatch.setattr(run_once, "ensure_directional_protection", lambda symbol, side, avg, qty, risk, levels, trade_id=None: (
+    monkeypatch.setattr(run_once, "ensure_directional_protection", lambda symbol, side, avg, qty, risk, levels, trade_id=None, **kwargs: (
         protection_calls.append({"qty": qty, "levels": levels}) or
         {"status": "PROTECTED", "tp_orders": [], "sl_result": {"order_id": "SL_OK"}, "effective_tp_levels": []}
     ))
@@ -6966,7 +6987,7 @@ def test_reconcile_defers_tp_repair_while_partial_fill_is_unresolved(monkeypatch
     monkeypatch.setattr(run_once, "get_positions", lambda **kwargs: [
         {"symbol": "AAA-USDT", "positionSide": "LONG", "positionAmt": "0.7", "avgPrice": "100"},
     ])
-    monkeypatch.setattr(run_once, "ensure_directional_protection", lambda symbol, side, avg, qty, risk, levels, trade_id=None: (
+    monkeypatch.setattr(run_once, "ensure_directional_protection", lambda symbol, side, avg, qty, risk, levels, trade_id=None, **kwargs: (
         protection_calls.append({"qty": qty, "levels": levels}) or
         {"status": "PROTECTED", "tp_orders": [], "sl_result": {"order_id": "SL_OK"}, "effective_tp_levels": []}
     ))
@@ -7127,6 +7148,7 @@ def test_reconcile_sl_restarts_from_persisted_active_trade_state_without_duplica
     monkeypatch.setattr(run_once, "get_positions", lambda **kwargs: [
         {"symbol": "AAA-USDT", "positionSide": "LONG", "positionAmt": "0.7", "avgPrice": "100"},
     ])
+    monkeypatch.setattr(run_once, "get_order", lambda *a, **k: {"status": "ok", "order_status": "NEW", "executed_qty": 0.0})
     monkeypatch.setattr(run_once, "update_active_trade_protection", persist_protection)
     monkeypatch.setattr(run_once.telemetry, "record_position_reconciliation", lambda **kwargs: None)
     monkeypatch.setattr(run_once.telemetry, "record_state_conflict", lambda **kwargs: None)
@@ -7183,7 +7205,7 @@ def test_reconcile_partial_three_tp_fill_preserves_all_original_leg_allocations(
     monkeypatch.setattr(run_once, "get_positions", lambda **kwargs: [
         {"symbol": "AAA-USDT", "positionSide": "LONG", "positionAmt": "0.8", "avgPrice": "100"},
     ])
-    monkeypatch.setattr(run_once, "ensure_directional_protection", lambda symbol, side, avg, qty, risk, new_levels, trade_id=None: (
+    monkeypatch.setattr(run_once, "ensure_directional_protection", lambda symbol, side, avg, qty, risk, new_levels, trade_id=None, **kwargs: (
         protection_calls.append({"qty": qty, "levels": new_levels}) or
         {"status": "PROTECTED", "tp_orders": [], "sl_result": {"order_id": "SL_OK"}, "effective_tp_levels": []}
     ))
@@ -7199,7 +7221,7 @@ def test_reconcile_partial_three_tp_fill_preserves_all_original_leg_allocations(
     assert remaining == pytest.approx({"tp1": 0.3, "tp2": 0.25, "tp3": 0.25})
 
 
-def test_shadow_delayed_be_simulates_all_three_production_tp_legs():
+def test_shadow_delayed_be_simulates_configured_two_tp_legs():
     import pandas as pd
     from event_engine.shadow import _simulate_management_only
 
@@ -7213,20 +7235,20 @@ def test_shadow_delayed_be_simulates_all_three_production_tp_legs():
     }])
     result = _simulate_management_only(
         all_bars, future, direction="LONG", entry=100.0, production_stop=90.0,
-        production_tp1=103.0, production_tp2=106.0, production_tp3=109.0,
+        production_tp1=103.0, production_tp2=106.0,
         mode="DELAYED_BE", parameter=0,
     )
     assert result["status"] == "ALL_TP_LEGS_REACHED"
-    assert result["realized_target_legs"] == ["tp1", "tp2", "tp3"]
+    assert result["realized_target_legs"] == ["tp1", "tp2"]
     assert result["realized_target_fraction"] == pytest.approx(1.0)
     assert result["residual_fraction"] == pytest.approx(0.0)
-    assert result["pnl_pct"] == pytest.approx(5.25)
+    assert result["pnl_pct"] == pytest.approx(4.5)
 
 
-def test_open_market_uses_quantity_precision_step_when_min_qty_is_missing(monkeypatch):
+def test_open_market_uses_quantity_precision_step_for_two_tp_legs_when_min_qty_is_missing(monkeypatch):
     from event_engine import bingx
-    monkeypatch.setenv("BINGX_MARGIN_USDT", "6.67")
-    monkeypatch.setattr(bingx, "MARGIN_USDT", 6.67)
+    monkeypatch.setenv("BINGX_MARGIN_USDT", "3.34")
+    monkeypatch.setattr(bingx, "MARGIN_USDT", 3.34)
     monkeypatch.setattr(bingx, "LEVERAGE", 3)
     monkeypatch.setattr(bingx, "MAX_LEVERAGE", 3)
     monkeypatch.setattr(bingx, "get_order", lambda *args, **kwargs: {"status": "not_found"})
@@ -7246,10 +7268,10 @@ def test_open_market_uses_quantity_precision_step_when_min_qty_is_missing(monkey
     result = bingx.open_market("BNB-USDT", "LONG", 1000.0, "EVT_TEST_NO_MIN_QTY")
     assert result["status"] == "skipped_tp_min_qty"
     assert result["min_tp_leg_qty"] == pytest.approx(0.01)
-    assert result["required_tp_qty"] == pytest.approx(0.04)
+    assert result["required_tp_qty"] == pytest.approx(0.02)
 
 
-def test_entry_order_lifecycle_distinguishes_three_tp_precheck_from_exchange_rejection():
+def test_entry_order_lifecycle_distinguishes_two_tp_precheck_from_exchange_rejection():
     import run_once
     assert run_once._entry_order_lifecycle_status("opened") == "ACKNOWLEDGED"
     assert run_once._entry_order_lifecycle_status("entry_pending") == "ACKNOWLEDGED"
@@ -7259,16 +7281,16 @@ def test_entry_order_lifecycle_distinguishes_three_tp_precheck_from_exchange_rej
     assert run_once._entry_order_lifecycle_status("rejected") == "REJECTED"
 
 
-def test_three_tp_minimum_quantity_is_rounded_up_and_preserves_50_25_25_weights():
+def test_two_tp_minimum_quantity_is_rounded_up_and_preserves_50_50_weights():
     from event_engine.bingx import _allocate_tp_quantities, _minimum_executable_qty, _minimum_position_qty_for_tp_plan
     minimum = _minimum_executable_qty(0.015, 2)
     assert float(minimum) == pytest.approx(0.02)
-    assert float(_minimum_position_qty_for_tp_plan(0.015, 2, [0.50, 0.25, 0.25])) == pytest.approx(0.08)
-    with pytest.raises(ValueError, match="minimum total quantity=0.08"):
-        _allocate_tp_quantities(0.06, 2, 0.015, [0.50, 0.25, 0.25])
-    quantities = _allocate_tp_quantities(0.08, 2, 0.015, [0.50, 0.25, 0.25])
-    assert quantities == pytest.approx([0.04, 0.02, 0.02])
-    assert sum(quantities) == pytest.approx(0.08)
+    assert float(_minimum_position_qty_for_tp_plan(0.015, 2, [0.50, 0.50])) == pytest.approx(0.04)
+    with pytest.raises(ValueError, match="minimum total quantity=0.04"):
+        _allocate_tp_quantities(0.02, 2, 0.015, [0.50, 0.50])
+    quantities = _allocate_tp_quantities(0.04, 2, 0.015, [0.50, 0.50])
+    assert quantities == pytest.approx([0.02, 0.02])
+    assert sum(quantities) == pytest.approx(0.04)
     assert all(q >= float(minimum) for q in quantities)
 
 

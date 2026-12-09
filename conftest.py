@@ -13,10 +13,13 @@ os.environ["ZONE_ENGINE_TESTS_ISOLATED"] = "1"
 @pytest.fixture(autouse=True)
 def isolate_repository_research_data(monkeypatch, tmp_path):
     """Never allow pytest research tests to mutate the repository's production data/."""
-    from event_engine import research, bingx, telemetry
+    from event_engine import research, bingx, telemetry, tracker
     # Default deterministic unit-test account mode is one-way; tests that exercise
     # hedge mode explicitly override the cache or mock position_side_param.
     bingx._POSITION_MODE_CACHE.update({"ts": 9999999999, "dual": False})
+    # Tracker unit tests must not make live public MARK_PRICE requests.
+    # Endpoint behavior is covered by dedicated bingx tests with a mocked request.
+    monkeypatch.setattr(tracker, "fetch_mark_price_klines", lambda *args, **kwargs: [])
 
     runtime_data = tmp_path / "research-data"
     runtime_data.mkdir(parents=True, exist_ok=True)
@@ -39,6 +42,9 @@ def isolate_repository_research_data(monkeypatch, tmp_path):
     }
     for name, value in telemetry_paths.items():
         monkeypatch.setattr(telemetry, name, value)
+    # The durable income cursor is runtime research state too; keep it inside
+    # each test's isolated data directory instead of the repository checkout.
+    monkeypatch.setattr(bingx, "INCOME_CURSOR_PATH", runtime_data / "research_income_cursor.json")
 
     # Do not create any other runtime data up-front: individual tests may intentionally
     # construct their own tmp/data directory for retention-policy assertions.
@@ -48,6 +54,8 @@ def isolate_repository_research_data(monkeypatch, tmp_path):
         "ENTRY_DECISIONS_PATH": runtime_data / "entry_decisions.jsonl",
         "MARKET_BARS_1H_PATH": runtime_data / "market_bars_1h.jsonl",
         "MARKET_BARS_5M_PATH": runtime_data / "market_bars_5m.jsonl",
+        "MARK_PRICE_BARS_1M_PATH": runtime_data / "mark_price_bars_1m.jsonl",
+        "MARK_PRICE_BARS_5M_PATH": runtime_data / "mark_price_bars_5m.jsonl",
         "RESEARCH_BAR_CURSORS_PATH": runtime_data / "research_bar_cursors.json",
         "RESEARCH_MANIFEST_PATH": runtime_data / "research_manifest.json",
         "RESEARCH_ERRORS_PATH": runtime_data / "research_persistence_errors.jsonl",

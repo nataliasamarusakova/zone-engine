@@ -139,17 +139,17 @@ def test_telegram_price_formatting_preserves_exchange_precision_without_scientif
     message = format_signal({
         "type": "LONG", "symbol": "TINY-USDT", "entry": 0.000123456789,
         "sl": 0.000111111119, "tp1": 0.000127160493,
-        "tp2": 0.000130864197, "tp3": 0.000134567876, "risk_pct": 10.0,
-        "tp1_rr": 0.3, "tp2_rr": 0.6, "tp3_rr": 0.9,
+        "tp2": 0.000130864197, "risk_pct": 10.0,
+        "tp1_rr": 0.3, "tp2_rr": 0.6,
         "zone": {"kind": "DEMAND"},
-        "target": {"tp1_pct": 3.0, "tp2_pct": 6.0, "tp3_pct": 9.0, "tp1_close_fraction": 0.5, "tp2_close_fraction": 0.25, "tp3_close_fraction": 0.25},
+        "target": {"tp1_pct": 3.0, "tp2_pct": 6.0, "tp1_close_fraction": 0.5, "tp2_close_fraction": 0.5},
         "confirmation": {},
     })
     assert "Entry reference: <code>0.000123456789</code>" in message
     assert "SL: <code>0.000111111119</code>" in message
     assert "TP1: <code>0.000127160493 (3% / 0.3R / 50%)</code>" in message
-    assert "TP2: <code>0.000130864197 (6% / 0.6R / 25%)</code>" in message
-    assert "TP3: <code>0.000134567876 (9% / 0.9R / 25%)</code>" in message
+    assert "TP2: <code>0.000130864197 (6% / 0.6R / 50%)</code>" in message
+    assert "TP3" not in message
 
 
 def test_telegram_never_displays_stale_or_unavailable_funding_as_a_rate():
@@ -397,18 +397,82 @@ def test_research_history_seed_marker_is_not_committed_when_bar_append_fails(tmp
     assert research.market_bar_history_seeded("AAA-USDT") is False
 
 
-def test_deferred_prefetch_skips_a_symbol_after_history_seed(tmp_path, monkeypatch):
+def test_deferred_prefetch_continues_after_history_seed_when_no_zones_are_active(tmp_path, monkeypatch):
     import run_once
 
     monkeypatch.setattr(run_once.research, "_load_cursors", lambda: {})
     monkeypatch.setattr(run_once.research, "market_bar_history_seeded", lambda *args, **kwargs: True)
+    calls = []
     monkeypatch.setattr(
         run_once, "_fetch_missing_research_5m_bars",
-        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("seeded symbol must not fetch 300 bars again")),
+        lambda payload, *args, **kwargs: calls.append(payload["symbol"]) or [{"timestamp": 123}],
     )
-    payload = {"symbol": "AAA-USDT", "provider": "binance", "bars_5m": [], "persist_bars_for_forward": True}
-    assert run_once._prefetch_missing_research_5m_bars([payload], {}, limit=300, max_workers=4) == {}
+    payload = {"symbol": "AAA-USDT", "provider": "binance", "bars_5m": [], "persist_bars_for_forward": True, "demand": [], "supply": []}
+    result = run_once._prefetch_missing_research_5m_bars([payload], {}, limit=300, max_workers=4)
+    assert calls == ["AAA-USDT"]
+    assert result[id(payload)] == [{"timestamp": 123}]
 
+
+
+def test_bingx_mark_price_klines_are_separate_and_support_1m_5m(monkeypatch):
+    from event_engine import bingx
+    calls = []
+    now_ms = int(pd.Timestamp.now(tz="UTC").timestamp() * 1000)
+    def fake_request(method, path, params, **kwargs):
+        calls.append((method, path, params, kwargs))
+        return {"code": 0, "data": [{"openTime": now_ms - 60_000, "closeTime": now_ms - 1, "open": "100", "high": "102", "low": "99", "close": "101", "volume": "0"}]}
+    monkeypatch.setattr(bingx, "to_bx_symbol", lambda symbol: "BTC-USDT")
+    monkeypatch.setattr(bingx, "_request", fake_request)
+    one = bingx.fetch_mark_price_klines("BTCUSDT", "1m", limit=2000)
+    five = bingx.fetch_mark_price_klines("BTCUSDT", "5m", limit=20)
+    assert len(one) == len(five) == 1
+    assert one[0]["price_source"] == "MARK_PRICE"
+    assert calls[0][1] == "/openApi/swap/v1/market/markPriceKlines"
+    assert calls[0][2]["limit"] == 1440
+    assert calls[1][2]["interval"] == "5m"
+    assert calls[0][3]["signed"] is False
+
+
+def test_mfe_mae_keeps_contract_and_mark_price_stats_and_tp1_phases():
+    from event_engine import tracker
+    trade = {"entry_price": 100.0, "direction": "LONG", "entry_ts": 1_000, "tp_fill_events": [{"leg": "TP1", "fill_time_ms": 2_000}]}
+    contract = [{"open_time": 1_100, "close_time": 1_200, "high": 102.0, "low": 99.0}, {"open_time": 2_100, "close_time": 2_200, "high": 105.0, "low": 98.0}]
+    mark = [{"open_time": 1_100, "close_time": 1_200, "high": 103.0, "low": 97.0, "close": 101.0, "price_source": "MARK_PRICE"}]
+    tracker._update_mfe_mae(trade, contract, mark_price_candles=mark)
+    assert trade["contract_mfe_pct"] == pytest.approx(5.0)
+    assert trade["mark_price_mfe_pct"] == pytest.approx(3.0)
+    assert trade["contract_mae_pct"] == pytest.approx(-2.0)
+    assert trade["mark_price_mae_pct"] == pytest.approx(-3.0)
+    assert trade["mfe_milestones_pct_contract_1m"]["1.5"]["before_tp1"] == 1_200
+    assert trade["mfe_milestones_pct_contract_1m"]["4.0"]["after_tp1"] == 2_200
+    assert trade["mfe_milestones_pct_mark_price_1m"]["2.0"]["before_tp1"] == 1_200
+
+
+def test_mfe_mae_fetch_limit_tracks_gap_and_caps_at_1440():
+    from event_engine import tracker
+    now_ms = 10 * 60 * 60 * 1000
+    trade = {"entry_ts": now_ms - 125 * 60_000, "mfe_mae_last_contract_1m_close_time": now_ms - 120 * 60_000}
+    assert tracker._mfe_mae_fetch_limit(trade, "contract_1m", now_ms=now_ms) == 122
+    trade["entry_ts"] = now_ms - 2000 * 60_000
+    trade["mfe_mae_last_contract_1m_close_time"] = now_ms - 2000 * 60_000
+    assert tracker._mfe_mae_fetch_limit(trade, "contract_1m", now_ms=now_ms) == 1440
+
+
+def test_zone_context_keeps_dictionary_when_atr50_is_nan():
+    from event_engine.signals import _zone_context
+    frame = pd.DataFrame({"close": [100.0] * 8, "atr50": [float("nan")] * 8})
+    result = _zone_context({"start": 0, "origin_ts_ms": 123}, 7, frame)
+    assert isinstance(result, dict)
+    assert result["impulse_atr"] is None
+
+
+def test_3h_aggregation_uses_exchange_close_time_at_59_999():
+    from event_engine.signals import _aggregate_complete_3h_bars
+    starts = pd.date_range("2026-10-01T00:00:00Z", periods=3, freq="1h")
+    bars = pd.DataFrame({"timestamp": starts, "close_time": starts + pd.Timedelta(hours=1) - pd.Timedelta(milliseconds=1), "open": [1,2,3], "high": [2,3,4], "low": [0,1,2], "close": [1.5,2.5,3.5], "volume": [1,1,1]})
+    result = _aggregate_complete_3h_bars(bars, pd.Timestamp("2026-10-01T03:00:00Z"))
+    assert len(result) == 1
+    assert result.iloc[0]["close"] == pytest.approx(3.5)
 
 def test_3h_zone_confluence_reuses_snapshot_within_symbol_scan(monkeypatch):
     from event_engine import signals
