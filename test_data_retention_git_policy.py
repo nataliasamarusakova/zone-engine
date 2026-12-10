@@ -16,8 +16,9 @@ def test_persistent_runtime_data_is_artifact_backed_and_ephemeral_data_is_ignore
     assert "data/retention_archive/" in lines
 
 
-def test_distributable_project_omits_operator_markdown_runbooks():
-    # Operator documentation is maintained outside the minimal runtime archive.
+def test_operator_retention_runbook_is_kept_outside_runtime_root():
+    # Keep the operational procedure in source control, but outside the
+    # minimal runtime project root used by the distributable package.
     assert not Path("DATA_RETENTION_RUNBOOK.md").exists()
 
 

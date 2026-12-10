@@ -215,6 +215,25 @@ def test_optional_entry_context_and_cross_venue_basis_are_post_order_ack(monkeyp
     assert execution["cross_venue_basis"]["capture_phase"] == "POST_ORDER_ACK"
 
 def test_cross_venue_basis_shadow_collection_is_disabled_by_default():
-    # The optional Binance request must not add latency to ordinary execution
-    # unless the operator explicitly enables the Shadow observation.
-    assert run_once.CROSS_VENUE_BASIS_SHADOW_ENABLED is False
+    # Test the import-time default in a clean process: CI may deliberately set
+    # CROSS_VENUE_BASIS_SHADOW_ENABLED=true for its research workflow.
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    env = os.environ.copy()
+    env.pop("CROSS_VENUE_BASIS_SHADOW_ENABLED", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import run_once; assert run_once.CROSS_VENUE_BASIS_SHADOW_ENABLED is False",
+        ],
+        cwd=Path(__file__).resolve().parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
