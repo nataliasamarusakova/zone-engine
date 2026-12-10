@@ -1121,7 +1121,8 @@ def test_mark_price_bars_persist_to_separate_price_basis_journals(tmp_path, monk
     assert not (tmp_path / "market_bars_5m.jsonl").exists()
 
 
-def test_update_outcomes_migrates_old_24h_processed_ids_to_72h_pending(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_72h_value", ["missing", None])
+def test_update_outcomes_migrates_old_24h_processed_ids_to_72h_pending(tmp_path, monkeypatch, legacy_72h_value):
     import research_forward
     from event_engine import research
     obs = {
@@ -1141,7 +1142,9 @@ def test_update_outcomes_migrates_old_24h_processed_ids_to_72h_pending(tmp_path,
     monkeypatch.setattr(research, "RESEARCH_MANIFEST_PATH", tmp_path / "manifest.json")
     state_path.write_text(json.dumps({"processed_observation_ids": [obs["observation_id"]], "outcome_state_bootstrap_v1": True}), encoding="utf-8")
     obs_path.write_text("", encoding="utf-8")
-    old_outcome = {**obs, "outcome_id": "OUT_OLD_24H", "record_type": "FORWARD_OUTCOME", "outcome_class": "SIGNAL_FORWARD_OUTCOME", "forward_path_complete_24h": True, "forward_path_complete_72h": False, "data_last_ts": "2026-01-02T00:00:00Z"}
+    old_outcome = {**obs, "outcome_id": "OUT_OLD_24H", "record_type": "FORWARD_OUTCOME", "outcome_class": "SIGNAL_FORWARD_OUTCOME", "forward_path_complete_24h": True, "data_last_ts": "2026-01-02T00:00:00Z"}
+    if legacy_72h_value != "missing":
+        old_outcome["forward_path_complete_72h"] = legacy_72h_value
     outcomes_path.write_text(json.dumps(old_outcome) + "\n", encoding="utf-8")
     start = pd.Timestamp(obs["observation_ts"])
     bars = []
@@ -1158,6 +1161,65 @@ def test_update_outcomes_migrates_old_24h_processed_ids_to_72h_pending(tmp_path,
     assert rows[-1]["forward_path_complete_72h"] is True
     saved_state = json.loads(state_path.read_text(encoding="utf-8"))
     assert obs["observation_id"] in saved_state["processed_observation_ids"]
+
+
+def test_update_outcomes_is_idempotent_for_censored_72h_outcome(tmp_path: Path, monkeypatch):
+    """A censored 72h result must not be migrated or appended on the next run."""
+    import research_forward
+
+    obs = {
+        "observation_id": "OBS_CENSORED_IDEMPOTENCY", "event_id": "EVT_CENSORED_IDEMPOTENCY",
+        "scan_id": "SCAN_CENSORED_IDEMPOTENCY", "event_type": "SIGNAL_CREATED",
+        "symbol": "EQUITY-USDT", "provider": "bingx", "source": "bingx_equity",
+        "direction": "LONG", "observation_ts": "2026-01-01T00:00:00Z",
+        "reference_price": 100.0, "decision_boundary_kind": "CLOSED_5M_EVENT_CLOSE",
+    }
+    obs_path = tmp_path / "zone_observations.jsonl"
+    bars_path = tmp_path / "market_bars_5m.jsonl"
+    outcomes_path = tmp_path / "research_outcomes.jsonl"
+    state_path = tmp_path / "research_outcome_state.json"
+    counterfactual_path = tmp_path / "counterfactual_experiments.jsonl"
+    monkeypatch.setattr(research_forward.research, "ZONE_OBSERVATIONS_PATH", obs_path)
+    monkeypatch.setattr(research_forward.research, "MARKET_BARS_5M_PATH", bars_path)
+    monkeypatch.setattr(research_forward.research, "RESEARCH_OUTCOMES_PATH", outcomes_path)
+    monkeypatch.setattr(research_forward.research, "RESEARCH_OUTCOME_STATE_PATH", state_path)
+    monkeypatch.setattr(research_forward.research, "RESEARCH_MANIFEST_PATH", tmp_path / "manifest.json")
+    monkeypatch.setattr(research_forward.research, "COUNTERFACTUAL_EXPERIMENTS_PATH", counterfactual_path)
+    obs_path.write_text(json.dumps(obs) + "\n", encoding="utf-8")
+
+    start = pd.Timestamp(obs["observation_ts"])
+    bars = []
+    for i in range(864):
+        if i == 600:  # one missing 5m candle at hour 50
+            continue
+        ts = start + pd.Timedelta(minutes=5 * i)
+        bars.append({
+            "symbol": obs["symbol"], "provider": obs["provider"], "timestamp": ts.isoformat(),
+            "close_time": (ts + pd.Timedelta(minutes=5)).isoformat(),
+            "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1.0,
+        })
+    bars_path.write_text("".join(json.dumps(row) + "\n" for row in bars), encoding="utf-8")
+    monkeypatch.setattr(
+        research_forward.pd.Timestamp, "now",
+        lambda *a, **k: pd.Timestamp("2026-01-04T01:00:00Z"),
+    )
+
+    first_ready, _ = research_forward.update_outcomes(write=True)
+    assert first_ready == 1
+    first_outcome_rows = outcomes_path.read_text(encoding="utf-8").splitlines()
+    first_counterfactual_rows = counterfactual_path.read_text(encoding="utf-8").splitlines()
+    assert len(first_outcome_rows) == 1
+    assert len(first_counterfactual_rows) == 1
+    assert json.loads(first_outcome_rows[0])["forward_path_complete_72h"] is False
+
+    second_ready, _ = research_forward.update_outcomes(write=True)
+    assert second_ready == 0
+    assert len(outcomes_path.read_text(encoding="utf-8").splitlines()) == 1
+    assert len(counterfactual_path.read_text(encoding="utf-8").splitlines()) == 1
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert obs["observation_id"] in state["processed_observation_ids"]
+    assert obs["observation_id"] not in state[research_forward.PENDING_OBSERVATIONS_STATE_KEY]
+
 
 def test_pending_forward_symbols_reads_72h_pending_state_without_raw_journal(tmp_path, monkeypatch):
     from event_engine import research
@@ -1333,6 +1395,40 @@ def test_forward_state_bootstrap_preserves_unknown_keys(tmp_path: Path, monkeypa
     stored = json.loads((tmp_path / "research_outcome_state.json").read_text(encoding="utf-8"))
     assert stored["future_extension_state"] == {"keep": True}
     assert stored["outcome_state_bootstrap_v1"] is True
+    assert stored["outcome_72h_migration_complete_v1"] is True
+
+
+def test_update_outcomes_skips_full_outcome_journal_read_after_migration(tmp_path: Path, monkeypatch):
+    import research_forward
+    from event_engine import research
+
+    outcomes_path = tmp_path / "research_outcomes.jsonl"
+    state_path = tmp_path / "research_outcome_state.json"
+    observations_path = tmp_path / "zone_observations.jsonl"
+    outcomes_path.write_text(json.dumps({"outcome_id": "OUT_EXISTING"}) + "\n", encoding="utf-8")
+    observations_path.write_text("", encoding="utf-8")
+    state_path.write_text(json.dumps({
+        "processed_observation_ids": ["OBS_ALREADY_PROCESSED"],
+        "outcome_state_bootstrap_v1": True,
+        "outcome_72h_migration_complete_v1": True,
+    }), encoding="utf-8")
+    monkeypatch.setattr(research, "RESEARCH_OUTCOME_STATE_PATH", state_path)
+    monkeypatch.setattr(research, "RESEARCH_OUTCOMES_PATH", outcomes_path)
+    monkeypatch.setattr(research, "ZONE_OBSERVATIONS_PATH", observations_path)
+    monkeypatch.setattr(research_forward, "_load_bars", lambda **_kwargs: pytest.fail("no bars expected"))
+
+    original_open = Path.open
+    def guarded_open(path, *args, **kwargs):
+        if path == outcomes_path:
+            pytest.fail("research_outcomes.jsonl must not be reread after migration completion")
+        return original_open(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", guarded_open)
+
+    ready, total = research_forward.update_outcomes(write=True)
+    assert ready == 0
+    assert total == 0
+    saved = json.loads(original_open(state_path, "r", encoding="utf-8").read())
+    assert saved["outcome_72h_migration_complete_v1"] is True
 
 
 def test_update_outcomes_scales_without_per_observation_dataframe_rescans(tmp_path: Path, monkeypatch):
@@ -1997,3 +2093,68 @@ def test_record_scan_symbol_does_not_attach_account_context_captured_after_event
     assert rows[0]["account_context_persisted"] is False
     assert rows[0]["account_context_age_ms_at_decision"] is None
     assert "account_equity" not in rows[0]["features"]
+
+
+def test_matured_gapped_72h_observation_is_finalized_with_censored_path(tmp_path: Path, monkeypatch):
+    import research_forward
+
+    obs = {
+        "observation_id": "OBS_GAPPED_72H", "event_id": "EVT_GAPPED_72H",
+        "scan_id": "SCAN_GAPPED_72H", "event_type": "SIGNAL_CREATED",
+        "symbol": "EQUITY-USDT", "provider": "bingx", "source": "bingx_equity",
+        "direction": "LONG", "observation_ts": "2026-01-01T00:00:00Z",
+        "reference_price": 100.0, "decision_boundary_kind": "CLOSED_5M_EVENT_CLOSE",
+    }
+    obs_path = tmp_path / "zone_observations.jsonl"
+    bars_path = tmp_path / "market_bars_5m.jsonl"
+    outcomes_path = tmp_path / "research_outcomes.jsonl"
+    state_path = tmp_path / "research_outcome_state.json"
+    monkeypatch.setattr(research_forward.research, "ZONE_OBSERVATIONS_PATH", obs_path)
+    monkeypatch.setattr(research_forward.research, "MARKET_BARS_5M_PATH", bars_path)
+    monkeypatch.setattr(research_forward.research, "RESEARCH_OUTCOMES_PATH", outcomes_path)
+    monkeypatch.setattr(research_forward.research, "RESEARCH_OUTCOME_STATE_PATH", state_path)
+    monkeypatch.setattr(research_forward.research, "RESEARCH_MANIFEST_PATH", tmp_path / "manifest.json")
+    monkeypatch.setattr(research_forward.research, "COUNTERFACTUAL_EXPERIMENTS_PATH", tmp_path / "counterfactual_experiments.jsonl")
+    obs_path.write_text(json.dumps(obs) + "\n", encoding="utf-8")
+
+    start = pd.Timestamp(obs["observation_ts"])
+    bars = []
+    for i in range(864):
+        if i == 600:  # one missing 5m candle at hour 50
+            continue
+        ts = start + pd.Timedelta(minutes=5 * i)
+        bars.append({
+            "symbol": obs["symbol"], "provider": obs["provider"],
+            "timestamp": ts.isoformat(),
+            "close_time": (ts + pd.Timedelta(minutes=5)).isoformat(),
+            "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1.0,
+        })
+    bars_path.write_text("\n".join(json.dumps(row) for row in bars) + "\n", encoding="utf-8")
+    monkeypatch.setattr(
+        research_forward.pd.Timestamp, "now",
+        lambda *a, **k: pd.Timestamp("2026-01-04T01:00:00Z"),
+    )
+
+    ready, total = research_forward.update_outcomes(write=True)
+
+    assert (ready, total) == (1, 1)
+    outcome = json.loads(outcomes_path.read_text(encoding="utf-8").splitlines()[0])
+    assert outcome["forward_path_complete_24h"] is True
+    assert outcome["forward_path_complete_72h"] is False
+    assert outcome["censored_path_4320m"] is True
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert "OBS_GAPPED_72H" not in state[research_forward.PENDING_OBSERVATIONS_STATE_KEY]
+    assert "OBS_GAPPED_72H" in state["processed_observation_ids"]
+
+    # A subsequent 5-minute run must treat False as a terminal censored result,
+    # not migrate it back to pending or append duplicate outcome/experiment rows.
+    ready_again, total_again = research_forward.update_outcomes(write=True)
+    assert (ready_again, total_again) == (0, 1)
+    outcome_rows = [json.loads(line) for line in outcomes_path.read_text(encoding="utf-8").splitlines()]
+    counterfactual_path = tmp_path / "counterfactual_experiments.jsonl"
+    counterfactual_rows = [json.loads(line) for line in counterfactual_path.read_text(encoding="utf-8").splitlines()]
+    assert len(outcome_rows) == 1
+    assert len(counterfactual_rows) == 1
+    state_again = json.loads(state_path.read_text(encoding="utf-8"))
+    assert "OBS_GAPPED_72H" not in state_again[research_forward.PENDING_OBSERVATIONS_STATE_KEY]
+    assert "OBS_GAPPED_72H" in state_again["processed_observation_ids"]

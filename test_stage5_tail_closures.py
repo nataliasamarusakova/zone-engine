@@ -312,3 +312,34 @@ def test_research_cache_collector_keeps_contract_and_mark_price_sources_separate
     assert mark["source"] == "bingx_mark_price"
     assert contract["timestamp"] == mark["timestamp"]
     assert contract["close"] != mark["close"]
+
+
+def test_research_cache_contract_normalizes_bingx_dict_candles_and_time_aliases():
+    import importlib.util
+
+    module_path = Path("event_engine/research_cache_backtest.py")
+    spec = importlib.util.spec_from_file_location("research_cache_backtest_contract_dict", module_path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    expected = {
+        "timestamp": 1_700_000_000_000,
+        "close_time": 1_700_000_299_999,
+        "open": 100.0, "high": 102.0, "low": 99.0,
+        "close": 101.5, "volume": 123.0,
+        "source": "bingx_contract", "interval": "5m",
+    }
+    for time_key in ("openTime", "open_time", "time"):
+        row = {
+            time_key: expected["timestamp"], "close_time": expected["close_time"],
+            "open": "100", "high": "102", "low": "99",
+            "close": "101.5", "volume": "123",
+        }
+        assert module._normalize_candle(row, "contract", "5m") == expected
+
+    close_alias = module._normalize_candle({
+        "openTime": expected["timestamp"], "closeTime": expected["close_time"],
+        "open": 100, "high": 102, "low": 99, "close": 101.5, "volume": 123,
+    }, "contract", "5m")
+    assert close_alias == expected

@@ -94,8 +94,27 @@ def test_live_reconciliation_tp_cross_keeps_verified_sl(monkeypatch):
     monkeypatch.setattr(bingx, "get_contract", lambda *a, **k: {"symbol": "AAA-USDT", "status": 1, "apiStateOpen": "true", "pricePrecision": 4, "quantityPrecision": 2, "tradeMinQuantity": 0.01})
     monkeypatch.setattr(bingx, "contract_exists", lambda *a, **k: True)
     monkeypatch.setattr(bingx, "get_position_mode", lambda *a, **k: "HEDGE")
-    monkeypatch.setattr(bingx, "_current_close_price", lambda _symbol: 106.0)
-    monkeypatch.setattr(bingx, "_request", lambda *a, **k: {"code": 0, "data": {"order": {"orderId": "SL1", "clientOrderId": expected_sl_client_id, "type": "STOP_MARKET", "stopPrice": "90.0", "origQty": "1.0", "side": "SELL", "positionSide": "LONG"}}})
+    # TP1 (103) is already crossed at 104, but TP2 (106) remains placeable.
+    monkeypatch.setattr(bingx, "_current_close_price", lambda _symbol: 104.0)
+    monkeypatch.setattr(bingx, "_request", lambda method, path, params=None, **kwargs: {
+        "code": 0, "data": {"order": {
+            "orderId": "SL1" if params.get("type") == "STOP_MARKET" else "TP2",
+            "clientOrderId": params.get("clientOrderId"),
+            "type": params.get("type"), "stopPrice": params.get("stopPrice"),
+            "origQty": params.get("quantity"), "side": params.get("side"),
+            "positionSide": params.get("positionSide"),
+        }}
+    })
+    monkeypatch.setattr(bingx, "_verify_open_order", lambda symbol, direction, **kwargs: {
+        "status": "verified",
+        "order": {
+            "orderId": "SL1" if kwargs["order_kind"] == "STOP_MARKET" else "TP2",
+            "clientOrderId": kwargs["client_order_id"],
+            "type": kwargs["order_kind"], "stopPrice": str(kwargs["expected_price"]),
+            "origQty": str(kwargs["expected_qty"]),
+            "side": "SELL", "positionSide": "LONG",
+        },
+    })
 
     result = bingx.ensure_directional_protection(
         "AAA-USDT", "LONG", 100.0, 1.0, 10.0,
@@ -105,6 +124,9 @@ def test_live_reconciliation_tp_cross_keeps_verified_sl(monkeypatch):
     assert result["status"] == "SL_ONLY"
     assert result["failure_class"] == "TP_TARGET_CROSSED_BEFORE_PROTECTION"
     assert result["tp_crossed_during_reconciliation"] is True
+    assert [(row["leg"], row["status"]) for row in result["tp_orders"]] == [
+        ("tp1", "crossed_deferred"), ("tp2", "created"),
+    ]
 
 
 def test_current_close_price_falls_back_to_ticker(monkeypatch):

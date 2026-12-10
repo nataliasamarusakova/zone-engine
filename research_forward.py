@@ -335,9 +335,27 @@ def _load_bars(
         for key, items in grouped.items():
             values: set[int] = set()
             for row in items:
-                stamp = _timestamp_series_to_utc(pd.Series([row.get("timestamp")])).iloc[0]
-                if not pd.isna(stamp):
-                    values.add(int(stamp.value))
+                raw_stamp = row.get("timestamp")
+                stamp_ns: int | None = None
+                if isinstance(raw_stamp, str):
+                    # ISO timestamps are the dominant JSONL representation.
+                    # Parse them with the stdlib fast path before falling back to
+                    # pandas' broader epoch/string normalizer.
+                    try:
+                        parsed = datetime.fromisoformat(raw_stamp.strip().replace("Z", "+00:00"))
+                        if parsed.tzinfo is None:
+                            parsed = parsed.replace(tzinfo=timezone.utc)
+                        else:
+                            parsed = parsed.astimezone(timezone.utc)
+                        stamp_ns = pd.Timestamp(parsed).value
+                    except (TypeError, ValueError, OverflowError):
+                        stamp_ns = None
+                if stamp_ns is None:
+                    stamp = research._parse_timestamp(raw_stamp)
+                    if stamp is not None and not pd.isna(stamp):
+                        stamp_ns = int(stamp.value)
+                if stamp_ns is not None:
+                    values.add(stamp_ns)
             live_opens[key] = values
 
         archive_symbols = set()
@@ -824,30 +842,47 @@ def update_outcomes(*, write: bool = False) -> tuple[int, int]:
         str(k): dict(v) for k, v in (state.get(PENDING_OBSERVATIONS_STATE_KEY) or {}).items()
         if isinstance(v, dict) and k and _pending_meta_is_replayable(v)
     }
-    # Migrate observations finalized by the old 24h-only implementation. Their
-    # old outcome row contains enough observation metadata to resume even when
-    # retention has already compacted the original journal row. Do not keep such
-    # IDs terminally processed until a complete 72h result has been written.
-    if processed and research.RESEARCH_OUTCOMES_PATH.exists():
-        try:
-            with research.RESEARCH_OUTCOMES_PATH.open("r", encoding="utf-8") as outcome_handle:
-                for line in outcome_handle:
-                    try:
-                        prior = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(prior, dict):
-                        continue
-                    oid = str(prior.get("observation_id") or "")
-                    if (
-                        oid and oid in processed
-                        and prior.get("outcome_class") != "INVALID_RESEARCH_OBSERVATION"
-                        and prior.get("forward_path_complete_72h") is not True
-                    ):
-                        processed.discard(oid)
-                        pending.setdefault(oid, _pending_meta_from_observation(prior, offset=-1))
-        except OSError as exc:
-            log.warning("[RESEARCH_FORWARD_MIGRATION] unable to inspect prior outcomes: %s", exc)
+    # The legacy 24h -> 72h outcome migration is a one-time journal scan.
+    # Once complete, the state flag prevents rereading an ever-growing JSONL on
+    # every five-minute run. Existing IDs are needed only during that scan.
+    migration_complete = bool(state.get("outcome_72h_migration_complete_v1"))
+    migration_scan_complete = migration_complete
+    existing_outcome_ids: set[str] = set()
+    if not migration_complete:
+        if research.RESEARCH_OUTCOMES_PATH.exists():
+            try:
+                with research.RESEARCH_OUTCOMES_PATH.open("r", encoding="utf-8") as outcome_handle:
+                    for line in outcome_handle:
+                        try:
+                            prior = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(prior, dict):
+                            continue
+                        prior_outcome_id = str(prior.get("outcome_id") or "")
+                        if prior_outcome_id:
+                            existing_outcome_ids.add(prior_outcome_id)
+                        oid = str(prior.get("observation_id") or "")
+                        # False is a valid terminal result. Only absent/null
+                        # fields identify legacy rows requiring 72h replay.
+                        if (
+                            oid and oid in processed
+                            and prior.get("outcome_class") != "INVALID_RESEARCH_OBSERVATION"
+                            and (
+                                "forward_path_complete_72h" not in prior
+                                or prior.get("forward_path_complete_72h") is None
+                            )
+                        ):
+                            processed.discard(oid)
+                            pending.setdefault(oid, _pending_meta_from_observation(prior, offset=-1))
+                migration_scan_complete = True
+            except OSError as exc:
+                # Do not mark the migration complete after a failed read; retry
+                # on the next invocation rather than silently skipping legacy rows.
+                migration_scan_complete = False
+                log.warning("[RESEARCH_FORWARD_MIGRATION] unable to inspect prior outcomes: %s", exc)
+        else:
+            migration_scan_complete = True
     legacy_pending_present = any(
         isinstance(v, dict) and not _pending_meta_is_replayable(v)
         for v in (state.get(PENDING_OBSERVATIONS_STATE_KEY) or {}).values()
@@ -1021,6 +1056,7 @@ def update_outcomes(*, write: bool = False) -> tuple[int, int]:
                 "updated_at": datetime.now(timezone.utc).isoformat(),
                 "processed_observation_ids": sorted(processed),
                 "outcome_state_bootstrap_v1": True,
+                "outcome_72h_migration_complete_v1": migration_scan_complete,
                 OBS_CURSOR_STATE_KEY: {
                     **_journal_signature(raw_path, scan_end_offset),
                     "schema_version": OBS_CURSOR_SCHEMA_VERSION,
@@ -1050,6 +1086,7 @@ def update_outcomes(*, write: bool = False) -> tuple[int, int]:
                 "updated_at": datetime.now(timezone.utc).isoformat(),
                 "processed_observation_ids": sorted(processed),
                 "outcome_state_bootstrap_v1": True,
+                "outcome_72h_migration_complete_v1": migration_scan_complete,
                 OBS_CURSOR_STATE_KEY: {**_journal_signature(raw_path, scan_end_offset), "schema_version": OBS_CURSOR_SCHEMA_VERSION, "offset": int(scan_end_offset)},
                 PENDING_OBSERVATIONS_STATE_KEY: pending_now,
                 "observation_journal_unique_count": int(total_observations),
@@ -1079,20 +1116,6 @@ def update_outcomes(*, write: bool = False) -> tuple[int, int]:
         index_seconds + prepare_seconds,
     )
 
-    existing_outcome_ids: set[str] = set()
-    if not bootstrap_complete and research.RESEARCH_OUTCOMES_PATH.exists():
-        with research.RESEARCH_OUTCOMES_PATH.open("r", encoding="utf-8") as outcome_handle:
-            for line in outcome_handle:
-                text = line.strip()
-                if not text:
-                    continue
-                try:
-                    row = json.loads(text)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(row, dict) and row.get("outcome_id"):
-                    existing_outcome_ids.add(str(row["outcome_id"]))
-
     calc_started = time.perf_counter()
     ready: list[dict[str, Any]] = list(terminal_invalid)
     for obs in observations:
@@ -1104,16 +1127,19 @@ def update_outcomes(*, write: bool = False) -> tuple[int, int]:
             if oid := str(obs.get("observation_id", "")):
                 pending_now[oid] = _pending_meta_from_observation(obs, offset=int((candidate_meta.get(oid) or {}).get("offset", 0)))
             continue
+        # Maturity is a time boundary, not a requirement for uninterrupted
+        # exchange data. Once 72h have elapsed, persist the best available
+        # outcome and let the per-horizon censored/complete flags describe gaps.
         outcome = _calculate_forward_outcome_indexed(
             obs, index, counterfactual_bars=counterfactual_bars_by_index_id.get(id(index)),
-            require_complete_72h=True,
+            require_complete_72h=False,
         )
         oid = str(obs.get("observation_id", ""))
         invalid_observation = isinstance(outcome, dict) and outcome.get("outcome_class") == "INVALID_RESEARCH_OBSERVATION"
-        if outcome is None or (not invalid_observation and not bool(outcome.get("forward_path_complete_72h"))):
+        if outcome is None:
             if oid:
-                # Keep the observation replayable until its full 72h path is complete.
-                # The final outcome contains both intermediate 24h and 48h fields.
+                # No future market sample exists at all yet; keep this observation
+                # replayable. Partial paths, however, are terminal at 72h maturity.
                 meta = pending_now.get(oid) or candidate_meta.get(oid) or {}
                 pending_now[oid] = _pending_meta_from_observation(obs, offset=int(meta.get("offset", 0)))
             continue
@@ -1162,6 +1188,7 @@ def update_outcomes(*, write: bool = False) -> tuple[int, int]:
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "processed_observation_ids": sorted(processed),
             "outcome_state_bootstrap_v1": True,
+            "outcome_72h_migration_complete_v1": migration_scan_complete,
             OBS_CURSOR_STATE_KEY: {**_journal_signature(raw_path, scan_end_offset), "schema_version": OBS_CURSOR_SCHEMA_VERSION, "offset": int(scan_end_offset)},
             PENDING_OBSERVATIONS_STATE_KEY: pending_now,
             "observation_journal_unique_count": int(total_observations),

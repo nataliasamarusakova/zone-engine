@@ -281,3 +281,32 @@ def test_missing_session_history_uses_not_captured_vwap_kind():
     assert features["btc_ema200_status"] == "NOT_CAPTURED"
     assert features["session_vwap_coverage"] == "NOT_CAPTURED"
     assert features["session_vwap_approx"] is None
+
+
+def test_deferred_btc_5m_preload_supplies_pre_entry_features_without_early_persistence(monkeypatch):
+    from contextlib import nullcontext
+    import run_once
+
+    start = pd.Timestamp("2026-11-08T00:00:00Z")
+    rows = [
+        _bar((start + pd.Timedelta(minutes=5 * i)).to_pydatetime(), 100.0 + i * 0.1)
+        for i in range(20)
+    ]
+    monkeypatch.setattr(run_once.request_metrics, "phase", lambda _name: nullcontext())
+    monkeypatch.setattr(run_once, "fetch_binance_klines", lambda *a, **k: rows)
+    monkeypatch.setattr(
+        run_once.research, "persist_market_bars",
+        lambda *a, **k: pytest.fail("deferred preload must not persist before execution"),
+    )
+
+    raw, btc_df = run_once._preload_btc_research_5m(scan_id="SCAN_DEFERRED", persist=False)
+
+    assert len(raw) == 20
+    assert not btc_df.empty
+    features = research._derive_time_series_features(
+        direction="LONG", df_5m=pd.DataFrame(rows), df_1h=None,
+        decision_ts=(start + pd.Timedelta(minutes=100)).isoformat(),
+        btc_df_5m=btc_df, btc_df_1h=None,
+    )
+    assert features["btc_return_5m_pct"] is not None
+    assert features["btc_return_1h_pct"] is not None

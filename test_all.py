@@ -2419,11 +2419,13 @@ def test_position_keys_normalizes_one_way_both_by_position_amount():
         {"symbol": "BBB-USDT", "positionSide": "BOTH", "positionAmt": "-2.50"},
         {"symbol": "CCC-USDT", "positionSide": "BOTH", "positionAmt": "0"},
         {"symbol": "DDD-USDT", "positionSide": "LONG", "positionAmt": "1"},
+        {"symbol": "EEE_USDT", "positionSide": "LONG", "positionAmt": "1"},
     ]
     assert run_once._position_keys(positions) == {
         ("AAAUSDT", "LONG"),
         ("BBBUSDT", "SHORT"),
         ("DDDUSDT", "LONG"),
+        ("EEEUSDT", "LONG"),
     }
 
 
@@ -2551,7 +2553,8 @@ def test_reconcile_open_orders_read_unavailable_preserves_position_and_blocks_en
     import run_once
 
     trade = {
-        "event_id": "ZONE_READ_UNAVAILABLE", "symbol": "AAA-USDT", "direction": "LONG",
+        "event_id": "ZONE_READ_UNAVAILABLE", "attempt_id": "ATT_READ_UNAVAILABLE",
+        "symbol": "AAA-USDT", "direction": "LONG",
         "closed": False, "remaining_qty": 1.0, "planned_risk_pct": 10.0,
         "sl_order": {"order_id": "SL-KNOWN"},
         "tp_orders": [
@@ -2590,6 +2593,7 @@ def test_reconcile_open_orders_read_unavailable_preserves_position_and_blocks_en
     assert any(item.get("conflict_type") == "PROTECTION_READ_UNAVAILABLE" for item in conflicts)
     matching = [args for args, kwargs in ledger if args[2] == "RECON_PROTECTION_READ_UNAVAILABLE"]
     assert len(matching) == 1
+    assert matching[0][1] == "ATT_READ_UNAVAILABLE"
     details = matching[0][3]
     assert details["action"].startswith("preserve_position")
     assert details["last_known_protection"]["sl_order_id"] == "SL-KNOWN"
@@ -4033,10 +4037,12 @@ def test_register_active_trade_preserves_5m_trigger_metadata(monkeypatch, tmp_pa
     assert trade["event_type"] == "DEMAND_MIDPOINT_TOUCH_5M"
 
 
-def test_display_symbol_removes_hyphen_only_for_human_log_output():
+def test_position_symbol_key_normalizes_hyphen_and_underscore_consistently():
     import run_once
     assert run_once._display_symbol("NEAR-USDT") == "NEARUSDT"
     assert run_once._display_symbol("btc-usdt") == "BTCUSDT"
+    assert run_once._position_symbol_key("BTC_USDT") == "BTCUSDT"
+    assert run_once._position_symbol_key("BTC-USDT") == "BTCUSDT"
 
 
 def test_5m_zone_diagnostics_capture_window_and_processed_reasons(monkeypatch):

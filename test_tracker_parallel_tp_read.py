@@ -157,7 +157,7 @@ def test_first_tp_read_overlaps_klines_but_state_processing_remains_safe(monkeyp
         assert interval == "1m"
         kline_started.set()
         assert order_started.wait(timeout=2), "TP read did not start alongside klines"
-        return []
+        return [{"close": "101.25"}]
 
     def fake_order_evidence(symbol, order_id, *, entry_ts=None):
         worker_names.append(threading.current_thread().name)

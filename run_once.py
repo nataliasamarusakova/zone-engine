@@ -252,6 +252,28 @@ def _display_symbol(symbol: Any) -> str:
     return value.replace("-", "") if value else value
 
 
+def _preload_btc_research_5m(*, scan_id: str, persist: bool) -> tuple[list[dict[str, Any]], pd.DataFrame]:
+    """Capture BTC 5m context before symbol decisions; optionally persist immediately.
+
+    Deferred mode keeps this pre-entry snapshot in memory for feature calculation
+    and postpones the JSONL write until the post-execution research flush.
+    """
+    try:
+        with request_metrics.phase("research_preload_btc_5m"):
+            rows = fetch_binance_klines("BTCUSDT", interval="5m", limit=288, retryable=False) or []
+        frame = pd.DataFrame(rows) if rows else pd.DataFrame()
+        if rows and persist:
+            research.persist_market_bars(
+                "BTC-USDT", "5m", rows, provider="binance",
+                source="binance_spot_btc_context", scan_id=scan_id,
+                code_commit_sha=CODE_COMMIT_SHA,
+            )
+        return rows, frame
+    except Exception as exc:
+        log.warning("[RESEARCH_BTC] 5m context unavailable: %s", exc)
+        return [], pd.DataFrame()
+
+
 def _atomic_write_text_durable(path: Path, text: str) -> None:
     """Atomically replace a small JSON/state file and durably commit its directory entry."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2022,8 +2044,14 @@ def _update_active_trades_with_snapshot(*, lightweight: bool = False) -> dict[st
         if "enrich_fill_history" in parameters or accepts_kwargs:
             kwargs["enrich_fill_history"] = False
     # Do not catch exceptions from the tracker itself: a genuine state failure
-    # must propagate to the caller's fail-closed execution guard.
-    update_active_trades(**kwargs)
+    # must propagate to the caller's fail-closed execution guard. The full final
+    # tracker pass is after all entry decisions; batch its read-only MARK_PRICE
+    # research writes so many open trades cause one manifest commit per pass.
+    if lightweight:
+        update_active_trades(**kwargs)
+    else:
+        with research.batch_persistence():
+            update_active_trades(**kwargs)
 
     if not lightweight:
         return None
@@ -2334,10 +2362,15 @@ def _normalize_position_direction(position: dict[str, Any]) -> str | None:
     return None
 
 
+def _position_symbol_key(symbol: Any) -> str:
+    """Normalize exchange position symbols identically on both reconciliation sides."""
+    return str(symbol or "").strip().upper().replace("-", "").replace("_", "")
+
+
 def _position_keys(positions: list[dict]) -> set[tuple[str, str]]:
     out: set[tuple[str, str]] = set()
     for p in positions:
-        symbol = str(p.get("symbol", "")).strip().upper().replace("-", "").replace("_", "")
+        symbol = _position_symbol_key(p.get("symbol"))
         direction = _normalize_position_direction(p)
         try:
             qty = abs(float(p.get("positionAmt", 0) or 0))
@@ -3034,7 +3067,7 @@ def reconcile_all_open_positions(*, open_orders_snapshot: dict[str, Any] | None 
                     ),
                     owner_event_ids=[str(event_id)],
                 )
-                _append_execution_ledger(str(event_id), None, "RECON_PROTECTION_READ_UNAVAILABLE", {
+                _append_execution_ledger(str(event_id), trade.get("attempt_id"), "RECON_PROTECTION_READ_UNAVAILABLE", {
                     "status": "deferred", "symbol": symbol, "direction": side,
                     "error": error,
                     "action": "preserve_position_and_last_known_protection_retry_next_cycle_block_new_entries",
@@ -3074,7 +3107,7 @@ def reconcile_all_open_positions(*, open_orders_snapshot: dict[str, Any] | None 
                         message="SL is verified but one or more expected TP legs are not fully verified; keeping the SL and retrying reconciliation",
                         owner_event_ids=[str(event_id)],
                     )
-                    _append_execution_ledger(str(event_id), None, "RECON_PROTECTION_PARTIAL", {
+                    _append_execution_ledger(str(event_id), trade.get("attempt_id"), "RECON_PROTECTION_PARTIAL", {
                         "status": "SL_ONLY", "symbol": symbol, "direction": side,
                         "error": result.get("error"), "action": "keep_verified_sl_retry_missing_tp_and_block_new_entries",
                     })
@@ -3114,9 +3147,9 @@ def reconcile_all_open_positions(*, open_orders_snapshot: dict[str, Any] | None 
                         close_event_ts_ms=None, retry_number=0,
                         position_check={"status": "not_found"}, result=cleanup_result,
                     )
-                    _append_execution_ledger(str(event_id), None, "RECON_PROTECTION_FAILURE_EMERGENCY_CLOSE", {"status": "closed_verified", "symbol": symbol, "direction": side, "close": close_result, "protection_cleanup": cleanup_result})
+                    _append_execution_ledger(str(event_id), trade.get("attempt_id"), "RECON_PROTECTION_FAILURE_EMERGENCY_CLOSE", {"status": "closed_verified", "symbol": symbol, "direction": side, "close": close_result, "protection_cleanup": cleanup_result})
                 else:
-                    _append_execution_ledger(str(event_id), None, "RECON_PROTECTION_FAILURE_EMERGENCY_CLOSE", {"status": "close_unverified", "symbol": symbol, "direction": side, "close": close_result, "action": "existing_exchange_protection_left_untouched"})
+                    _append_execution_ledger(str(event_id), trade.get("attempt_id"), "RECON_PROTECTION_FAILURE_EMERGENCY_CLOSE", {"status": "close_unverified", "symbol": symbol, "direction": side, "close": close_result, "action": "existing_exchange_protection_left_untouched"})
                     log.critical("[RECON_PROTECTION_CLOSE_UNVERIFIED] event=%s symbol=%s side=%s; preserving any exchange orders and blocking entries", event_id, symbol, side)
         except Exception as exc:
             unresolved = True
@@ -3125,7 +3158,7 @@ def reconcile_all_open_positions(*, open_orders_snapshot: dict[str, Any] | None 
     # Second pass: local active trades missing from the exchange position snapshot.
     exchange_keys = _position_keys(positions)
     normalized_exchange_keys = {
-        (_display_symbol(symbol), str(direction).upper())
+        (_position_symbol_key(symbol), str(direction).upper())
         for symbol, direction in exchange_keys
     }
     for event_id, trade in active.items():
@@ -3133,7 +3166,7 @@ def reconcile_all_open_positions(*, open_orders_snapshot: dict[str, Any] | None 
             continue
         symbol = str(trade.get("symbol", "")).upper()
         direction = str(trade.get("direction", "")).upper()
-        norm_symbol = _display_symbol(symbol)
+        norm_symbol = _position_symbol_key(symbol)
         if not symbol or direction not in {"LONG", "SHORT"}:
             continue
         if (norm_symbol, direction) not in normalized_exchange_keys:
@@ -3865,7 +3898,7 @@ def _rollback_after_registration_failure(
             },
         )
     except Exception as exc:
-        _append_execution_ledger(event_id, None, "REGISTRATION_ROLLBACK_JOURNAL_FAILED", {"error": f"{type(exc).__name__}: {exc}"})
+        _append_execution_ledger(event_id, attempt_id, "REGISTRATION_ROLLBACK_JOURNAL_FAILED", {"error": f"{type(exc).__name__}: {exc}"})
     return {
         "status": final_status,
         "error": str(reason),
@@ -5907,18 +5940,16 @@ def main() -> None:
         except Exception as exc:
             log.warning("[RESEARCH_ACCOUNT] account context unavailable: %s", exc)
 
-    # Research-only BTC context is fetched once per scan and reused by all symbol observations.
+    # Capture BTC 5m context before scan_one() even when research writes are
+    # deferred. Decision features must use pre-entry data; only persistence waits.
+    btc_raw_5m: list[dict[str, Any]] = []
     btc_research_df_5m = pd.DataFrame()
     btc_research_df_1h = pd.DataFrame()
+    if research.RESEARCH_ENABLED:
+        btc_raw_5m, btc_research_df_5m = _preload_btc_research_5m(
+            scan_id=scan_id, persist=not RESEARCH_DEFER_UNTIL_AFTER_EXECUTION,
+        )
     if research.RESEARCH_ENABLED and not RESEARCH_DEFER_UNTIL_AFTER_EXECUTION:
-        try:
-            with request_metrics.phase("research_preload_btc_5m"):
-                btc_raw_5m = fetch_binance_klines("BTCUSDT", interval="5m", limit=288, retryable=False)
-            if btc_raw_5m:
-                btc_research_df_5m = pd.DataFrame(btc_raw_5m)
-                research.persist_market_bars("BTC-USDT", "5m", btc_raw_5m, provider="binance", source="binance_spot_btc_context", scan_id=scan_id, code_commit_sha=CODE_COMMIT_SHA)
-        except Exception as exc:
-            log.warning("[RESEARCH_BTC] 5m context unavailable: %s", exc)
         try:
             with request_metrics.phase("research_preload_btc_1h"):
                 btc_raw_1h = fetch_binance_klines("BTCUSDT", interval="1h", limit=300, retryable=False)
@@ -6624,7 +6655,7 @@ def main() -> None:
     for signal in latest_by_symbol.values():
         symbol_key = str(signal["symbol"]).upper()
         bx = get_contract(signal["symbol"])
-        bx_symbol = _display_symbol((bx or {}).get("symbol", signal["symbol"]))
+        bx_symbol = _position_symbol_key((bx or {}).get("symbol", signal["symbol"]))
         key = (bx_symbol, signal["type"])
         opposite = (bx_symbol, "SHORT" if signal["type"] == "LONG" else "LONG")
         event_id = str(signal["event_id"])
@@ -6884,7 +6915,7 @@ def main() -> None:
             terminal=(True if _is_protected_execution_status(execution) else bool(_is_terminal_execution_failure(execution))),
         )
         if _is_protected_execution_status(execution):
-            bx_position_symbol = _display_symbol(
+            bx_position_symbol = _position_symbol_key(
                 (execution.get("position") or {}).get("symbol") or signal.get("symbol")
             )
             open_keys.add((bx_position_symbol, str(signal.get("type")).upper()))
@@ -6993,15 +7024,18 @@ def main() -> None:
                 research.record_account_context(post_account)
         except Exception as exc:
             log.warning("[RESEARCH_ACCOUNT_POST] account context unavailable: %s", exc)
-        btc_raw_5m: list[dict[str, Any]] = []
         btc_raw_1h: list[dict[str, Any]] = []
-        try:
-            with request_metrics.phase("research_post_btc_5m"):
-                btc_raw_5m = fetch_binance_klines("BTCUSDT", interval="5m", limit=288, retryable=False)
-            if btc_raw_5m:
-                research.persist_market_bars("BTC-USDT", "5m", btc_raw_5m, provider="binance", source="binance_spot_btc_context_post_execution", scan_id=scan_id, code_commit_sha=CODE_COMMIT_SHA)
-        except Exception as exc:
-            log.warning("[RESEARCH_BTC_POST] 5m context unavailable: %s", exc)
+        # Persist the same pre-entry BTC 5m snapshot used by scan features. Do not
+        # refetch after execution: that would make the research input phase ambiguous.
+        if btc_raw_5m:
+            try:
+                research.persist_market_bars(
+                    "BTC-USDT", "5m", btc_raw_5m, provider="binance",
+                    source="binance_spot_btc_context", scan_id=scan_id,
+                    code_commit_sha=CODE_COMMIT_SHA,
+                )
+            except Exception as exc:
+                log.warning("[RESEARCH_BTC_POST] 5m context persistence failed: %s", exc)
         try:
             with request_metrics.phase("research_post_btc_1h"):
                 btc_raw_1h = fetch_binance_klines("BTCUSDT", interval="1h", limit=300, retryable=False)
@@ -7010,7 +7044,7 @@ def main() -> None:
         except Exception as exc:
             log.warning("[RESEARCH_BTC_POST] 1h context unavailable: %s", exc)
 
-        btc_df_5m = pd.DataFrame(btc_raw_5m) if btc_raw_5m else None
+        btc_df_5m = btc_research_df_5m if not btc_research_df_5m.empty else None
         btc_df_1h = pd.DataFrame(btc_raw_1h) if btc_raw_1h else None
         deferred_rows = list(deferred_research_rows)
         research_batch_size = _research_persistence_batch_size()
