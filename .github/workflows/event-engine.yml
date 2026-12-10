@@ -987,9 +987,15 @@ jobs:
           expected_run="$GITHUB_RUN_ID"
           artifact_json=""
           found_id=""
-          for attempt in 1 2 3; do
-            artifact_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=zone-engine-runtime-state&per_page=10")"
-            found_id="$(jq -r --arg run "$expected_run" '
+          # GitHub's artifact listing can lag a successful upload. Retry for up
+          # to roughly 54 seconds and inspect the first 100 artifacts each time.
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if ! artifact_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=zone-engine-runtime-state&per_page=100" 2>/dev/null)"; then
+              echo "GitHub artifact API lookup failed (attempt $attempt/10); retrying."
+              if [ "$attempt" -lt 10 ]; then sleep "$((attempt + 1))"; fi
+              continue
+            fi
+            if ! found_id="$(jq -r --arg run "$expected_run" '
               [.artifacts[]
                 | select(.name == "zone-engine-runtime-state")
                 | select(.expired == false)
@@ -998,15 +1004,19 @@ jobs:
               | sort_by(.created_at)
               | last
               | .id // empty
-            ' <<< "$artifact_json")"
+            ' <<< "$artifact_json")"; then
+              found_id=""
+            fi
             if [ -n "$found_id" ]; then
               echo "artifact_id=$found_id" >> "$GITHUB_OUTPUT"
               echo "Runtime-state artifact verified in GitHub (id=$found_id, run=$expected_run)."
               exit 0
             fi
-            sleep "$attempt"
+            if [ "$attempt" -lt 10 ]; then
+              sleep "$((attempt + 1))"
+            fi
           done
-          echo "::error::Runtime-state upload step succeeded but the artifact is not visible through the API; refusing to untrack Git state."
+          echo "::error::Runtime-state upload step succeeded but the artifact is not visible through the API after bounded retries; refusing to untrack Git state."
           exit 1
 
       - name: Download and verify uploaded runtime-state bundle
