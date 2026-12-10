@@ -53,22 +53,43 @@ def _finite(value: Any) -> float:
 def _normalize_candle(row: Any, source: str, interval: str) -> dict[str, Any] | None:
     step = INTERVAL_MS[interval]
     if source == "contract":
-        if not isinstance(row, (list, tuple)) or len(row) < 6:
+        if isinstance(row, (list, tuple)):
+            if len(row) < 6:
+                return None
+            ts = int(row[0])
+            close_time = int(row[6]) if len(row) > 6 and row[6] not in (None, "") else ts + step - 1
+            values = row[1:6]
+            open_value, high_value, low_value, close_value, volume_value = values
+        elif isinstance(row, dict):
+            def pick(*names: str) -> Any:
+                for name in names:
+                    if name in row and row[name] not in (None, ""):
+                        return row[name]
+                return None
+
+            raw_ts = pick("openTime", "open_time", "time")
+            if raw_ts is None:
+                return None
+            ts = int(raw_ts)
+            raw_close_time = pick("closeTime", "close_time")
+            close_time = int(raw_close_time) if raw_close_time is not None else ts + step - 1
+            open_value = pick("open")
+            high_value = pick("high")
+            low_value = pick("low")
+            close_value = pick("close")
+            volume_value = pick("volume")
+        else:
             return None
-        ts = int(row[0])
-        close_time = int(row[6]) if len(row) > 6 and row[6] not in (None, "") else ts + step - 1
-        values = row[1:6]
-        volume = values[4]
         return {
             "timestamp": ts, "close_time": close_time,
-            "open": _finite(values[0]), "high": _finite(values[1]),
-            "low": _finite(values[2]), "close": _finite(values[3]),
-            "volume": _finite(volume), "source": "bingx_contract",
+            "open": _finite(open_value), "high": _finite(high_value),
+            "low": _finite(low_value), "close": _finite(close_value),
+            "volume": _finite(volume_value), "source": "bingx_contract",
             "interval": interval,
         }
     if not isinstance(row, dict):
         return None
-    ts = row.get("time", row.get("timestamp"))
+    ts = row.get("openTime", row.get("time", row.get("timestamp")))
     if ts in (None, ""):
         return None
     ts = int(ts)
@@ -125,9 +146,10 @@ def collect_series(
 ) -> dict[str, Any]:
     if interval not in INTERVAL_MS:
         raise ValueError(f"unsupported interval {interval}")
-    end_ms = int(time.time() * 1000)
-    start_ms = end_ms - int(days) * 24 * 60 * 60 * 1000
     step = INTERVAL_MS[interval]
+    # Never request or count the currently-forming candle as closed history.
+    end_ms = (int(time.time() * 1000) // step) * step - step
+    start_ms = end_ms - int(days) * 24 * 60 * 60 * 1000
     output_dir.mkdir(parents=True, exist_ok=True)
     target = output_dir / f"{symbol.replace('-', '')}__{source}__{interval}.jsonl"
     tmp = target.with_suffix(target.suffix + ".tmp")

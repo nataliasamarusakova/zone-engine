@@ -4220,6 +4220,31 @@ def _entry_remainder_unverified(trade: dict[str, Any]) -> bool:
     return flag and str(state.get("status", "")).lower() != "settled"
 
 
+def _resolve_accounting_exit_reason(
+    current_reason: str, *, complete_fill_based_close: bool,
+    has_be_exit: bool, has_sl_exit: bool, has_tp_exit: bool,
+    accounting_exit_roles: set[str], protection_cleanup_pending: bool,
+    persisted_exit_reason: str,
+) -> str:
+    """Resolve whole-trade exit reason without relabeling manual/emergency exits."""
+    if has_be_exit:
+        return "BREAK_EVEN"
+    if has_sl_exit:
+        return "STOP_LOSS"
+    if (
+        complete_fill_based_close and has_tp_exit
+        and not (has_be_exit or has_sl_exit or "EXIT" in accounting_exit_roles)
+    ):
+        return "TAKE_PROFIT_FULL"
+    if (
+        protection_cleanup_pending
+        and persisted_exit_reason == "MANUAL_CLOSE_RECONCILED"
+        and not (has_be_exit or has_sl_exit)
+    ):
+        return "MANUAL_CLOSE_RECONCILED"
+    return current_reason
+
+
 def update_active_trades(
     *, position_snapshot: list[dict] | None = None,
     capture_metrics: bool = True,
@@ -4427,14 +4452,18 @@ def update_active_trades(
                     ) or []
                 except Exception as exc:
                     log.warning("[TRACKER] MARK_PRICE 5m kline fetch error for %s: %s", symbol, exc)
+                trade["last_contract_price"] = cur_price
                 _update_mfe_mae(trade, k1m, mark_price_candles=mark1m, mark_price_5m_candles=mark5m)
                 if research.RESEARCH_ENABLED:
-                    research.persist_mark_price_bars(
-                        symbol, "1m", mark1m, scan_id=str(trade.get("scan_id") or trade.get("event_id") or "tracker"),
-                    )
-                    research.persist_mark_price_bars(
-                        symbol, "5m", mark5m, scan_id=str(trade.get("scan_id") or trade.get("event_id") or "tracker"),
-                    )
+                    scan_ref = str(trade.get("scan_id") or trade.get("event_id") or "tracker")
+                    if mark1m:
+                        research.persist_mark_price_bars(
+                            symbol, "1m", mark1m, scan_id=scan_ref,
+                        )
+                    if mark5m:
+                        research.persist_mark_price_bars(
+                            symbol, "5m", mark5m, scan_id=scan_ref,
+                        )
                 current_pnl = _calc_trade_pnl_pct(entry_price, cur_price, direction)
                 trade["current_pnl_pct"] = current_pnl
             else:
@@ -5462,20 +5491,16 @@ def update_active_trades(
             has_tp_exit = any(role.startswith("TP") for role in accounting_exit_roles) or any(
                 "_TP" in cid for cid in accounting_exit_client_ids
             )
-            if has_be_exit:
-                exit_reason = "BREAK_EVEN"
-            elif has_sl_exit:
-                exit_reason = "STOP_LOSS"
-            elif complete_fill_based_close and has_tp_exit and not (has_be_exit or has_sl_exit):
-                exit_reason = "TAKE_PROFIT_FULL"
-            elif (
-                trade.get("protection_cleanup_pending")
-                and persisted_exit_reason == "MANUAL_CLOSE_RECONCILED"
-                and not (has_be_exit or has_sl_exit or has_tp_exit)
-            ):
-                # Preserve the already-reconciled manual close while cleanup is
-                # retried; a later missing history response must not relabel it.
-                exit_reason = "MANUAL_CLOSE_RECONCILED"
+            exit_reason = _resolve_accounting_exit_reason(
+                exit_reason,
+                complete_fill_based_close=complete_fill_based_close,
+                has_be_exit=has_be_exit,
+                has_sl_exit=has_sl_exit,
+                has_tp_exit=has_tp_exit,
+                accounting_exit_roles=accounting_exit_roles,
+                protection_cleanup_pending=bool(trade.get("protection_cleanup_pending")),
+                persisted_exit_reason=persisted_exit_reason,
+            )
             trade["exit_reason"] = exit_reason
             trade["close_execution_evidence"] = _close_execution_evidence(trade, fill_accounting)
             close_execution_evidence = trade["close_execution_evidence"]

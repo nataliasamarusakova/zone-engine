@@ -3337,7 +3337,7 @@ def get_execution_quote(
             exchange_time_ms = provenance.get("quote_exchange_time_ms")
             if not accepted:
                 if rejection_reason == "execution_quote_missing_exchange_timestamp":
-                    log.warning("[EXEC_QUOTE_TIMESTAMP_MISSING] %s | source=depth | row_time_fields=%s", bx, _quote_timestamp_field_names(resp, bx))
+                    log.warning("[EXEC_QUOTE_TIMESTAMP_MISSING] %s | source=depth | row_time_fields=%s", bx, _quote_timestamp_field_names(depth_resp, bx))
                 log.warning("[EXEC_QUOTE_REJECT] %s | depth | %s", bx, rejection_reason)
             else:
                 log.warning("[EXEC_QUOTE_FALLBACK] %s | bookTicker invalid -> depth", bx)
@@ -4317,7 +4317,7 @@ def _current_close_price(symbol: str) -> float | None:
         rows = fetch_klines(symbol, "1m", limit=2)
     except Exception as exc:
         log.warning("[BINGX] Failed to read current 1m price for %s: %s", symbol, exc)
-        return None
+        rows = []
 
     if rows:
         try:
@@ -4912,6 +4912,7 @@ def ensure_directional_protection(
 
     tp_results = []
     tp_cleanup_errors: list[dict[str, str]] = []
+    reconciliation_tp_crossed = False
     current_price = None
     current_price_checked = False
 
@@ -5006,10 +5007,16 @@ def ensure_directional_protection(
             # Initial protection is established before local ownership is committed.
             # Never reduce the just-opened position with a market TP in this window;
             # return a protection failure so the caller uses its verified rollback path.
-            log.critical(
-                "[BINGX] TP target already crossed during initial protection for %s %s: price=%s current=%s",
-                symbol, leg, _format_price(tp_price, price_precision), _format_price(current_price, price_precision),
-            )
+            if initial_entry:
+                log.critical(
+                    "[BINGX] TP target already crossed during initial protection for %s %s: price=%s current=%s",
+                    symbol, leg, _format_price(tp_price, price_precision), _format_price(current_price, price_precision),
+                )
+            else:
+                log.warning(
+                    "[BINGX] TP target crossed during live reconciliation for %s %s: price=%s current=%s",
+                    symbol, leg, _format_price(tp_price, price_precision), _format_price(current_price, price_precision),
+                )
             crossed_result = {
                 "symbol": symbol,
                 "bx_symbol": bx_symbol,
@@ -5023,10 +5030,14 @@ def ensure_directional_protection(
                 "failure_class": "TP_TARGET_CROSSED_BEFORE_PROTECTION",
             }
             if not initial_entry:
-                crossed_result["status"] = "SL_ONLY"
-                crossed_result["tp_crossed_during_reconciliation"] = True
-                log.warning("[BINGX] TP target crossed during live reconciliation for %s %s; verified SL retained", symbol, leg)
-                return crossed_result
+                tp_results.append({
+                    "leg": leg, "status": "crossed_deferred",
+                    "reason": "trigger_already_crossed_during_reconciliation",
+                    "price": tp_price, "qty": tp_qty, "pnl_pct": pnl_pct,
+                })
+                reconciliation_tp_crossed = True
+                log.warning("[BINGX] TP target crossed during live reconciliation for %s %s; retaining verified SL and checking later TP legs", symbol, leg)
+                continue
             crossed_result["status"] = "PROTECTION_FAILED"
             crossed_result["error"] = f"tp_target_crossed_before_initial_protection: leg={leg} tp={tp_price} current={current_price}"
             return crossed_result
@@ -5195,6 +5206,7 @@ def ensure_directional_protection(
         "tp_orders": tp_results,
         "tp_cleanup_errors": tp_cleanup_errors,
         "sl_result": sl_result,
+        **({"tp_crossed_during_reconciliation": True, "failure_class": "TP_TARGET_CROSSED_BEFORE_PROTECTION"} if reconciliation_tp_crossed else {}),
     }
 
 

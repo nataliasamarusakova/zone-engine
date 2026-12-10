@@ -1484,7 +1484,7 @@ def _compact_data_locked(*, apply: bool, archive_root: Path, now: datetime) -> d
     )
     for mark_name in ("mark_price_bars_1m.jsonl", "mark_price_bars_5m.jsonl"):
         results["files"][mark_name] = _compact_jsonl(
-            DATA_DIR / mark_name, lambda row: (
+            DATA_DIR / mark_name, lambda _line_no, row: (
                 _parse_ts(row.get("timestamp")) is None
                 or _parse_ts(row.get("timestamp")) >= now - timedelta(hours=36)
             ), archive_root=archive_root,

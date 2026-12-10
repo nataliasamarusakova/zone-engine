@@ -652,6 +652,23 @@ def _flush_persistence_batch(state: dict[str, Any]) -> dict[str, Any]:
                 manifest_deltas["persistence_errors"] = manifest_deltas.get("persistence_errors", 0) + 1
                 errors.append(("bar_cursor_batch_write", RESEARCH_BAR_CURSORS_PATH, exc, None))
 
+    # MARK_PRICE bars are independent of observation/cursor commits. They are
+    # collected by final_tracker after execution and flushed in one append per
+    # timeframe, with their counters included in the same manifest rewrite.
+    for timeframe, path in (("1m", MARK_PRICE_BARS_1M_PATH), ("5m", MARK_PRICE_BARS_5M_PATH)):
+        rows = state.get("mark_price_bars", {}).get(timeframe, [])
+        if not rows:
+            continue
+        try:
+            written = _append_market_bars_idempotent_locked(path, rows)
+            result[f"mark_price_bars_{timeframe}_written"] = written
+            if written:
+                counter = f"mark_price_bars_{timeframe}_written"
+                manifest_deltas[counter] = manifest_deltas.get(counter, 0) + written
+        except Exception as exc:
+            manifest_deltas["persistence_errors"] = manifest_deltas.get("persistence_errors", 0) + 1
+            errors.append(("mark_price_bar_batch_write", path, exc, None))
+
     if manifest_deltas:
         try:
             _apply_manifest_deltas(manifest_deltas)
@@ -692,6 +709,7 @@ def batch_persistence():
         "cursor_cache": None,
         "cursor_updates": {},
         "market_bars": {"1h": [], "5m": []},
+        "mark_price_bars": {"1m": [], "5m": []},
         "flush_result": {},
     }
     _PERSISTENCE_BATCH = state
@@ -1272,6 +1290,11 @@ def persist_mark_price_bars(
                 "open": opn, "high": high, "low": low, "close": close, "volume": volume,
                 "scan_id": scan_id, "code_commit_sha": code_commit_sha, "recorded_at": _now_iso(),
             })
+        if not normalized:
+            return 0
+        if _PERSISTENCE_BATCH is not None:
+            _PERSISTENCE_BATCH["mark_price_bars"][tf].extend(normalized)
+            return len(normalized)
         path = MARK_PRICE_BARS_1M_PATH if tf == "1m" else MARK_PRICE_BARS_5M_PATH
         written = _append_market_bars_idempotent_locked(path, normalized)
         if written:
