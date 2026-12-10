@@ -21,7 +21,7 @@ def _load_backtest_module():
 def test_engine_version_is_advanced_from_stage5_baseline():
     from event_engine.version import ENGINE_VERSION
 
-    assert ENGINE_VERSION == "5.5.46"
+    assert ENGINE_VERSION == "5.5.48"
 
 
 @pytest.mark.parametrize(

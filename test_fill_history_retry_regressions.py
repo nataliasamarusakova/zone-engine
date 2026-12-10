@@ -138,3 +138,106 @@ def test_research_account_snapshot_keeps_fills_unknown_after_retry_fails(monkeyp
     assert snapshot["recent_fill_status"] == "error"
     assert snapshot["recent_fill_source"] == "UNAVAILABLE"
     assert snapshot["recent_realized_pnl_total"] is None
+
+
+def test_get_fill_orders_parses_bingx_fill_history_orders_wrapper(monkeypatch):
+    from event_engine import bingx
+
+    monkeypatch.setattr(bingx, "to_bx_symbol", lambda symbol: symbol)
+    monkeypatch.setattr(bingx, "credentials_available", lambda: True)
+    captured = {}
+
+    def fake_request(method, path, params=None, **kwargs):
+        captured.update(method=method, path=path, params=dict(params or {}))
+        return {
+            "code": 0,
+            "msg": "",
+            "data": {
+                "fill_history_orders": [{
+                    "tradeId": "API3-ENTRY-FILL-1",
+                    "orderId": "2130967345200369664",
+                    "symbol": "API3-USDT",
+                    "side": "SELL",
+                    "positionSide": "SHORT",
+                    "price": "0.1816",
+                    "qty": "55",
+                    "commission": "-0.00499",
+                    "realizedPnl": "0",
+                    "time": 1796897181550,
+                }],
+                "total": 1,
+            },
+        }
+
+    monkeypatch.setattr(bingx, "_request", fake_request)
+    fills = bingx.get_fill_orders(
+        "API3-USDT", 1796897121000, 1796898474777,
+        order_id="2130967345200369664",
+    )
+
+    assert captured["method"] == "GET"
+    assert captured["path"] == bingx.FILL_HISTORY_PATH
+    assert captured["params"] == {
+        "symbol": "API3-USDT",
+        "startTs": 1796897121000,
+        "endTs": 1796898474777,
+        "pageIndex": 1,
+        "pageSize": 1000,
+        "orderId": "2130967345200369664",
+    }
+    assert len(fills) == 1
+    assert fills[0]["order_id"] == "2130967345200369664"
+    assert fills[0]["trade_id"] == "API3-ENTRY-FILL-1"
+    assert fills[0]["qty"] == pytest.approx(55.0)
+    assert fills[0]["price"] == pytest.approx(0.1816)
+    assert fills[0]["fee"] == pytest.approx(-0.00499)
+    assert fills[0]["realized_pnl"] == pytest.approx(0.0)
+    assert fills[0]["time_ms"] == 1796897181550
+
+
+def test_trade_fill_accounting_uses_wrapped_fill_history_for_entry_fee_and_net_pnl(monkeypatch):
+    from event_engine import bingx, tracker
+
+    monkeypatch.setattr(bingx, "to_bx_symbol", lambda symbol: symbol)
+    monkeypatch.setattr(bingx, "credentials_available", lambda: True)
+    monkeypatch.setattr(tracker, "credentials_available", lambda: True)
+
+    rows = [
+        {
+            "tradeId": "ENTRY-FILL", "orderId": "ENTRY1", "symbol": "AAA-USDT",
+            "side": "BUY", "price": "100", "qty": "1", "commission": "-0.1",
+            "realizedPnl": "0", "time": 100,
+        },
+        {
+            "tradeId": "EXIT-FILL", "orderId": "EXIT1", "symbol": "AAA-USDT",
+            "side": "SELL", "price": "102", "qty": "1", "commission": "-0.2",
+            "realizedPnl": "2", "time": 200,
+        },
+    ]
+
+    def fake_request(method, path, params=None, **kwargs):
+        assert path == bingx.FILL_HISTORY_PATH
+        assert "currency" not in (params or {})
+        return {"code": 0, "data": {"fill_history_orders": rows, "total": len(rows)}}
+
+    monkeypatch.setattr(bingx, "_request", fake_request)
+    monkeypatch.setattr(
+        tracker, "_get_order_execution_evidence",
+        lambda symbol, order_id, **kwargs: {
+            "status": "ok", "order_id": order_id, "order_status": "FILLED",
+            "executed_qty": 1.0, "avg_price": 100.0 if order_id == "ENTRY1" else 102.0,
+        },
+    )
+
+    result = tracker._collect_trade_fill_accounting({
+        "symbol": "AAA-USDT", "direction": "LONG", "entry_ts": 1,
+        "entry_order": {"order_id": "ENTRY1"}, "exit_order_id": "EXIT1",
+    }, 1000)
+
+    assert result["status"] == "VERIFIED"
+    assert len(result["fills"]) == 2
+    assert result["entry_fee_raw"] == pytest.approx(-0.1)
+    assert result["exit_fee_raw"] == pytest.approx(-0.2)
+    assert result["fees_paid_abs"] == pytest.approx(0.3)
+    assert result["gross_realized_pnl_abs"] == pytest.approx(2.0)
+    assert result["net_realized_pnl_abs"] == pytest.approx(1.7)

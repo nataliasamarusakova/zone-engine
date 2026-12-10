@@ -5344,6 +5344,26 @@ def _write_runtime_version_metadata() -> None:
         log.warning("[VERSION_METADATA] write failed: %s", type(exc).__name__)
 
 
+def _notification_signal_with_market_context(
+    signal: dict[str, Any], execution: dict[str, Any],
+) -> dict[str, Any]:
+    """Copy the fill-rebased signal and attach the freshest captured context."""
+    executed_signal = execution.get("executed_signal")
+    notification_signal = dict(executed_signal) if isinstance(executed_signal, dict) else dict(signal)
+    market_context = signal.get("post_order_ack_market_context")
+    context_key = "post_order_ack_market_context"
+    if not isinstance(market_context, dict):
+        market_context = signal.get("pre_execution_market_context")
+        context_key = "pre_execution_market_context"
+    if isinstance(market_context, dict):
+        notification_signal[context_key] = copy.deepcopy(market_context)
+        if market_context.get("funding_rate") is not None:
+            notification_signal["funding_rate"] = market_context.get("funding_rate")
+        elif market_context.get("funding_rate_pct") is not None:
+            notification_signal["funding_rate_pct"] = market_context.get("funding_rate_pct")
+    return notification_signal
+
+
 def _send_signal(signal: dict[str, Any], execution: dict[str, Any] | None = None) -> None:
     # Entry notifications are sent only after a position is actually opened
     # and mandatory SL/TP protection has been verified.
@@ -6975,6 +6995,9 @@ def main() -> None:
                     "[EMERGENCY_CLOSE_LEDGER_PENDING] event_id=%s: rollback is not sufficiently evidenced for a canonical close record",
                     event_id,
                 )
+        # `_send_signal` prefers the fill-rebased copy created inside execution.
+        # Attach post-ack context to that exact copy, not only to the source signal.
+        execution["executed_signal"] = _notification_signal_with_market_context(signal, execution)
         _send_signal(signal, execution)
         if str(execution.get("status")) == "opened_protected":
             executed += 1

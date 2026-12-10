@@ -341,3 +341,27 @@ def test_legacy_hashed_zone_visit_key_migrates_for_single_candidate(monkeypatch)
     assert updated["zones"][stable_key]["state"] == "LOCKED"
     assert updated["zones"][stable_key]["visit_id"] == "COTI_OLD_LOCK"
     assert legacy_key not in updated["zones"]
+
+
+def test_income_backfill_treats_successful_null_data_as_empty_and_advances_cursor(tmp_path, monkeypatch):
+    from event_engine import bingx
+
+    cursor_path = tmp_path / "income_cursor.json"
+    monkeypatch.setattr(bingx, "INCOME_CURSOR_PATH", cursor_path)
+    captured = 1_765_000_000_000
+    calls = []
+
+    def fake_request(method, path, params=None, **kwargs):
+        calls.append((method, path, dict(params or {})))
+        return {"code": 0, "msg": "", "data": None}
+
+    monkeypatch.setattr(bingx, "_request", fake_request)
+    result = bingx._fetch_income_backfill(captured, 60, timeout_sec=1.0)
+
+    assert result["status"] == "ok"
+    assert result["rows"] == []
+    assert result["backfill_pending"] is True
+    assert len(calls) == 1
+    assert calls[0][1] == bingx.INCOME_PATH
+    assert bingx._load_income_cursor_ms() == result["next_start_ms"]
+    assert result["next_start_ms"] == result["end_ms"] + 1

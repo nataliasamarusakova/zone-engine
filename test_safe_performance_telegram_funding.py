@@ -198,6 +198,9 @@ def test_workflow_uses_bounded_faster_scan_without_sampling_or_parallel_writers(
     assert 'MAX_SCAN_SYMBOLS: "0"' in workflow
     assert 'WATCHLIST_ONLY: "false"' in workflow
     assert "cancel-in-progress: false" in workflow
+    verify_step = workflow.split("- name: Verify runtime-state artifact is durable", 1)[1].split("- name: Download and verify uploaded runtime-state bundle", 1)[0]
+    assert "per_page=100" in verify_step
+    assert "for attempt in 1 2 3 4 5 6 7 8 9 10" in verify_step
 
 
 def test_funding_fallback_selects_latest_exchange_period_not_response_order(monkeypatch):
@@ -239,3 +242,81 @@ def test_funding_lookup_never_accepts_a_single_row_for_another_symbol(monkeypatc
     result = bingx.fetch_funding_snapshot("XRP-USDT")
     assert result["status"] == "unverified"
     assert "funding_rate_pct" not in result
+
+
+def test_telegram_format_signal_prefers_post_order_ack_funding_and_code_symbol():
+    from event_engine.telegram import format_signal
+
+    message = format_signal(
+        {
+            "type": "SHORT", "symbol": "PARTI-USDT", "entry": 1, "sl": 1.1,
+            "tp1": 0.97, "tp2": 0.94, "risk_pct": 10,
+            "tp1_rr": 0.3, "tp2_rr": 0.6,
+            "target": {"tp1_pct": 3, "tp2_pct": 6},
+            "post_order_ack_market_context": {
+                "status": "ok", "capture_phase": "POST_ORDER_ACK",
+                "funding_rate": -0.000123,
+            },
+        },
+        funding={"status": "unverified"},
+    )
+
+    assert "<code>PARTIUSDT</code>" in message
+    assert "Funding: <code>-0.0123%</code>" in message
+    assert "UNVERIFIED" not in message
+
+
+def test_telegram_format_signal_uses_pre_execution_context_when_post_ack_absent():
+    from event_engine.telegram import format_signal
+
+    message = format_signal(
+        {
+            "type": "LONG", "symbol": "AAA-USDT",
+            "pre_execution_market_context": {"funding_rate_pct": 0.025},
+        },
+        funding={"status": "unverified"},
+    )
+    assert "<code>AAAUSDT</code>" in message
+    assert "Funding: <code>+0.0250%</code>" in message
+
+
+def test_notification_signal_copies_post_ack_context_into_fill_rebased_signal():
+    import run_once
+
+    source = {
+        "symbol": "AAA-USDT",
+        "post_order_ack_market_context": {"funding_rate": 0.0002, "capture_phase": "POST_ORDER_ACK"},
+    }
+    execution = {"executed_signal": {"symbol": "AAA-USDT", "entry": 12.3}}
+    notification = run_once._notification_signal_with_market_context(source, execution)
+
+    assert notification["entry"] == 12.3
+    assert notification["post_order_ack_market_context"]["capture_phase"] == "POST_ORDER_ACK"
+    assert notification["funding_rate"] == pytest.approx(0.0002)
+    assert "post_order_ack_market_context" not in execution["executed_signal"]
+
+
+def test_trade_close_and_tp_messages_wrap_ticker_in_inline_code():
+    from event_engine.tracker import format_trade_closed_message, format_tp_hit_message
+
+    close_message = format_trade_closed_message(
+        name="PARTI", symbol="PARTI-USDT", direction="SHORT", entry_price=1.0,
+        exit_price=0.9, pnl_pct=10.0, realized_rr=1.0, planned_rr=0.6,
+        duration_min=5.0, peak_pnl=10.0, max_drawdown=0.0,
+        exit_reason="TP2", event_type="ZONE_TOUCH_5M", timeframe="5m",
+    )
+    tp_message = format_tp_hit_message(
+        name="PARTI", symbol="PARTI-USDT", leg="TP1", pnl_pct=3.0,
+        exec_price=0.97, closed_qty=1.0, remaining_qty=1.0, remaining_pct=50.0,
+    )
+    assert "<b><code>PARTIUSDT</code> — сделка закрыта</b>" in close_message
+    assert "<code>PARTIUSDT</code>" in tp_message
+
+
+def test_notification_signal_preserves_pre_execution_context_provenance():
+    import run_once
+
+    source = {"symbol": "AAA-USDT", "pre_execution_market_context": {"funding_rate": 0.0001}}
+    notification = run_once._notification_signal_with_market_context(source, {"executed_signal": {"symbol": "AAA-USDT"}})
+    assert notification["pre_execution_market_context"]["funding_rate"] == pytest.approx(0.0001)
+    assert "post_order_ack_market_context" not in notification
