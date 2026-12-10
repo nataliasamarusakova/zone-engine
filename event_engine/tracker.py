@@ -49,7 +49,7 @@ from event_engine.bingx import (
     _order_lifecycle_metadata,
     thread_local_retry_session,
 )
-from event_engine.telegram import send as send_tg
+from event_engine.telegram import send as send_tg, _code as _tg_code
 from event_engine import request_metrics, telemetry, research
 from event_engine.state_validation import validate_active_trade_record
 
@@ -1338,7 +1338,7 @@ def format_tp_hit_message(
     exec_price: float, closed_qty: float, remaining_qty: float, remaining_pct: float,
 ) -> str:
     return (
-        f"💰 <b>{_display_symbol(symbol)}</b>\n\n"
+        f"💰 {_tg_code(_display_symbol(symbol))}\n\n"
         f"Leg: <b>{leg}</b>\n"
         f"PnL TP: <b>+{pnl_pct:.2f}%</b>\n"
         f"Цена исполнения: <code>{exec_price:.8g}</code>\n"
@@ -1362,7 +1362,7 @@ def format_trade_closed_message(
     planned_rr_text = f"{planned_rr:.3f}" if planned_rr is not None else "—"
 
     lines = [
-        f"{emoji} <b>{_display_symbol(symbol)} — сделка закрыта</b>",
+        f"{emoji} <b>{_tg_code(_display_symbol(symbol))} — сделка закрыта</b>",
         "",
         f"Направление: <b>{'LONG' if str(direction).upper() == 'LONG' else 'SHORT'}</b>",
         f"Вход <code>{entry_price:.8g}</code> → Выход <code>{exit_price:.8g}</code>   <b>{pnl_text}</b>",
@@ -1462,7 +1462,7 @@ def _notify_be_failure(symbol: str, direction: str, detail: str, *, event_id: st
     else:
         suffix = "Состояние rollback требует reconciliation; закрытие не считается подтверждённым."
     text = (
-        f"🛑 <b>BE move failed ({_display_symbol(symbol)} {direction})</b>\n"
+        f"🛑 <b>BE move failed ({_tg_code(_display_symbol(symbol))} {direction})</b>\n"
         f"Status: <code>{detail}</code>\n"
         f"{suffix}"
     )

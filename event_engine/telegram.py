@@ -258,6 +258,22 @@ def format_signal(
     )
     volume_value = _fmt_num(volume_ratio, 3) if volume_ratio not in (None, "") else "—"
 
+    # The post-order-ack snapshot is the freshest context available for the
+    # notification. Its funding_rate is a decimal rate; Telegram displays percent.
+    market_context = event.get("post_order_ack_market_context") or event.get("pre_execution_market_context")
+    context_funding = None
+    if isinstance(market_context, dict):
+        context_rate_pct = market_context.get("funding_rate_pct")
+        context_rate = market_context.get("funding_rate", event.get("funding_rate"))
+        if context_rate_pct is not None:
+            context_funding = {"status": "ok", "funding_rate_pct": context_rate_pct}
+        elif context_rate is not None:
+            try:
+                context_funding = {"status": "ok", "funding_rate_pct": float(context_rate) * 100.0}
+            except (TypeError, ValueError):
+                context_funding = None
+    funding_to_display = context_funding or funding
+
     lines = [
         f'<a href="{icon_url}">{icon}</a> {"LONG" if direction == "LONG" else "SHORT"} · {_code(symbol)}',
         "",
@@ -272,7 +288,7 @@ def format_signal(
         "CONFIRMATION",
         f"Volume / SMA20: {_code_escaped(volume_value)}",
         *mtf_lines,
-        f"Funding: {_code(_fmt_funding(funding))}",
+        f"Funding: {_code(_fmt_funding(funding_to_display))}",
     ]
     if execution:
         order = execution.get("order") if isinstance(execution.get("order"), dict) else {}

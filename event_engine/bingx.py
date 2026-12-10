@@ -90,6 +90,7 @@ _ALL_ORDERS_LAST_REQUEST_AT = 0.0
 _FILL_ROWS_WRAPPER_KEYS = (
     "rows", "list", "items", "data", "result", "records", "fills",
     "fillOrders", "fill_orders", "fillOrderList", "fill_order_list",
+    "fillHistoryOrders", "fill_history_orders",
     "orders", "orderList", "order_list", "tradeList", "trade_list",
     "listData", "dataList",
 )
@@ -3308,6 +3309,22 @@ def get_execution_quote(
         attempts.append(("bookTicker", resp))
 
         parsed = _parse_top_of_book_payload(resp, bx, "bookTicker")
+        if parsed is None:
+            data = resp.get("data") if isinstance(resp, dict) else None
+            if isinstance(data, dict):
+                nested = data.get("book_ticker") or data.get("bookTicker")
+                row_keys = sorted(nested.keys()) if isinstance(nested, dict) else sorted(data.keys())
+                data_type = "dict"
+            elif isinstance(data, list):
+                row_keys = sorted(data[0].keys()) if data and isinstance(data[0], dict) else []
+                data_type = "list"
+            else:
+                row_keys = []
+                data_type = type(data).__name__
+            log.warning(
+                "[EXEC_QUOTE_REJECT] %s | bookTicker | payload_unparseable code=%s data_type=%s row_fields=%s",
+                bx, resp.get("code") if isinstance(resp, dict) else None, data_type, row_keys,
+            )
         if parsed is not None:
             bid, ask, quote_time = parsed
             accepted, provenance, rejection_reason = _quote_acceptance(quote_time)
@@ -3945,6 +3962,11 @@ def _query_income_window(start_ms: int, end_ms: int, *, timeout_sec: float) -> l
         message = response.get("msg") if isinstance(response, dict) else "invalid response"
         raise RuntimeError(f"income query failed: code={code} msg={message}")
     rows = response.get("data")
+    # BingX returns data=null for a successful window with no income events.
+    # This is an authoritative empty result, not a malformed response; allowing
+    # it through also lets the durable cursor advance across quiet intervals.
+    if rows is None:
+        return []
     if not isinstance(rows, list):
         raise RuntimeError(f"income query returned unrecognized data shape: {_fill_payload_shape(rows)}")
     if len(rows) < 1000:
