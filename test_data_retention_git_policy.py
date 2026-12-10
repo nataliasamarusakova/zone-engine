@@ -16,10 +16,15 @@ def test_persistent_runtime_data_is_artifact_backed_and_ephemeral_data_is_ignore
     assert "data/retention_archive/" in lines
 
 
-def test_operator_retention_runbook_is_kept_outside_runtime_root():
-    # Keep the operational procedure in source control, but outside the
-    # minimal runtime project root used by the distributable package.
-    assert not Path("DATA_RETENTION_RUNBOOK.md").exists()
+def test_operator_retention_runbook_is_kept_in_project_root():
+    # The operator procedure is part of the repository and stays at its root.
+    # It documents the runtime-state and cumulative retention recovery chains.
+    path = Path("DATA_RETENTION_RUNBOOK.md")
+    assert path.is_file()
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("# Runtime-state and retention-archive runbook")
+    assert "## Runtime-state artifact" in text
+    assert "## Cumulative retention archive" in text
 
 
 def test_pytest_has_global_repository_data_isolation():
