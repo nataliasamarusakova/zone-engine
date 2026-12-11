@@ -5511,6 +5511,7 @@ def test_protection_creation_does_not_mark_open_order_as_execution_fill(monkeypa
     assert all(x.get("execution_verified") is None for x in successful if x.get("fill_evidence_status") != "CONFIRMED")
     tp_posts = [x for x in post_calls if x.get("type") == "TAKE_PROFIT_MARKET"]
     assert [float(x["stopPrice"]) for x in tp_posts] == pytest.approx([103.0, 106.0, 109.0])
+    assert all(x.get("workingType") == "MARK_PRICE" for x in tp_posts)
     assert [float(x["quantity"]) for x in tp_posts] == pytest.approx([0.5, 0.25, 0.25])
     assert result["protection_validation"]["tp_qty_valid"] is True
     assert sum(x["qty"] for x in result["effective_tp_levels"]) == pytest.approx(1.0)

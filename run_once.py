@@ -1077,6 +1077,11 @@ def _normalize_closed_5m(bars: list[dict[str, Any]]) -> pd.DataFrame:
     return x
 
 
+def _signal_zone_state_snapshot(previous_scan_state: dict[str, Any], updated_visit_state: dict[str, Any]) -> dict[str, Any]:
+    """Merge transient previous-bar guards with the current persisted visit state."""
+    return {**previous_scan_state, **updated_visit_state}
+
+
 def _build_5m_zone_signal(
     symbol: str,
     direction: str,
@@ -1742,7 +1747,11 @@ def _process_5m_zone_visits(
                         "structure_room_R": (structural_distance / research_risk_abs) if research_risk_abs else None,
                     })
             try:
-                signal = _build_5m_zone_signal(symbol, direction, zone, bar, prev, df_1h, demand, supply, state, df_5m=x)
+                # Preserve the temporary previous-bar guard flags from `state`,
+                # but let the freshly-mutated persisted visit state `zs` win for
+                # first_touch_ts / visit_id / touch_count in the signal snapshot.
+                signal_zone_state = _signal_zone_state_snapshot(state, zs)
+                signal = _build_5m_zone_signal(symbol, direction, zone, bar, prev, df_1h, demand, supply, signal_zone_state, df_5m=x)
             except ValueError as exc:
                 reason = str(exc)
                 zs.update({"state": "LOCKED", "lock_reason": reason, "trigger_event_id": None})

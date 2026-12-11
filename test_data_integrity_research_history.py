@@ -310,3 +310,17 @@ def test_deferred_btc_5m_preload_supplies_pre_entry_features_without_early_persi
     )
     assert features["btc_return_5m_pct"] is not None
     assert features["btc_return_1h_pct"] is not None
+
+
+def test_merge_market_bar_history_normalizes_mixed_close_time_representations():
+    start = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    persisted = [_bar(start, 100.0)]
+    persisted[0]["close_time"] = (start + timedelta(minutes=5) - timedelta(milliseconds=1)).isoformat()
+    current_time = start + timedelta(minutes=5)
+    current = [_bar(current_time, 101.0)]
+    current[0]["close_time"] = int((current_time + timedelta(minutes=5) - timedelta(milliseconds=1)).timestamp() * 1000)
+
+    merged = research.merge_market_bar_history(persisted, current, timeframe="5m")
+    assert all(isinstance(row["close_time"], str) for row in merged)
+    assert pd.Timestamp(merged[0]["close_time"]) == start + timedelta(minutes=5) - timedelta(milliseconds=1)
+    assert pd.Timestamp(merged[1]["close_time"]) == current_time + timedelta(minutes=5) - timedelta(milliseconds=1)
