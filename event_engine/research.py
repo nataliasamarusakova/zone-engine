@@ -309,6 +309,13 @@ def merge_market_bar_history(
                 continue
             row = dict(raw)
             row["timestamp"] = ts.isoformat()
+            # Persisted close_time values are commonly ISO strings while fresh
+            # Binance REST rows carry epoch milliseconds. Normalize both fields
+            # at merge time so downstream pandas consumers never receive a mixed
+            # object column with ambiguous epoch units.
+            close_ts = _parse_timestamp(row.get("close_time"))
+            if close_ts is not None:
+                row["close_time"] = close_ts.isoformat()
             existing = merged.get(ts.isoformat())
             if existing is not None:
                 # Prefer every non-null field from the current exchange payload,

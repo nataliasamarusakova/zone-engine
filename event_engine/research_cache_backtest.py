@@ -2,11 +2,10 @@
 """Build continuous BingX Contract/MARK_PRICE 1m/5m caches and replay a 2-TP grid.
 
 This is a read-only research utility. It never authenticates, submits orders, or
-changes exchange state. The backtest consumes explicit entry events (JSONL) so
-that execution-overlay comparisons do not pretend to regenerate the strategy's
-signal logic. Trigger checks use the selected candle source; fills are modeled
-at trigger prices plus configured adverse slippage, not claimed as historical
-exchange fills. Funding is not inferred from candle data.
+changes exchange state. Legacy commands replay explicit entry events (JSONL).
+Stage-1 MTF commands (`collect-mtf`, `backtest-mtf`) collect Binance Spot and
+BingX Contract/MARK_PRICE/Funding history, then replay Pine-equivalent 1H/3H/4H
+zone snapshots on 5m bars with explicit execution-model limitations.
 """
 from __future__ import annotations
 
@@ -407,6 +406,13 @@ def run_grid(entries_path: Path, cache_dir: Path, output_path: Path, *, source: 
 
 
 def main() -> int:
+    # Stage-1 MTF research is isolated from the legacy entry-overlay commands.
+    if len(sys.argv) > 1 and sys.argv[1] in {"collect-mtf", "backtest-mtf"}:
+        try:
+            from event_engine.mtf_stage1 import main as mtf_main
+        except ModuleNotFoundError:
+            from mtf_stage1 import main as mtf_main
+        return mtf_main(sys.argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     collect = sub.add_parser("collect", help="collect Contract and MARK_PRICE 1m/5m history")

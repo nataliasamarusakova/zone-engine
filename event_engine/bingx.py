@@ -3134,8 +3134,8 @@ def _parse_top_of_book_payload(resp: Any, symbol: str, source: str) -> tuple[flo
     if not isinstance(row, dict) or not _symbol_matches(row):
         return None
     try:
-        bid = float(row.get("bidPrice", 0) or 0)
-        ask = float(row.get("askPrice", 0) or 0)
+        bid = float(row.get("bidPrice") or row.get("bid_price") or row.get("bid") or 0)
+        ask = float(row.get("askPrice") or row.get("ask_price") or row.get("ask") or 0)
     except (TypeError, ValueError):
         return None
     if not _valid_quote(bid, ask):
@@ -3269,6 +3269,60 @@ def _quote_acceptance(quote_time: Any, *, observed_at_ms: int | None = None) -> 
     return True, provenance, None
 
 
+def _book_ticker_reject_diagnostics(resp: Any, symbol: str) -> dict[str, Any]:
+    """Extract safe top-of-book fields and classify parser rejection without dumping payloads."""
+    data = resp.get("data") if isinstance(resp, dict) else None
+    target = str(symbol).strip().upper().replace("-", "").replace("_", "")
+    row: dict[str, Any] | None = None
+    if isinstance(data, dict):
+        nested = data.get("book_ticker") or data.get("bookTicker")
+        if isinstance(nested, dict):
+            row = nested
+        elif isinstance(nested, list):
+            row = next((item for item in nested if isinstance(item, dict) and
+                        str(item.get("symbol", "")).strip().upper().replace("-", "").replace("_", "") == target), None)
+            if row is None and len(nested) == 1 and isinstance(nested[0], dict):
+                row = nested[0]
+        else:
+            row = data
+    elif isinstance(data, list):
+        row = next((item for item in data if isinstance(item, dict) and
+                    str(item.get("symbol", "")).strip().upper().replace("-", "").replace("_", "") == target), None)
+        if row is None and len(data) == 1 and isinstance(data[0], dict):
+            row = data[0]
+        if row is None and data and isinstance(data[0], dict):
+            row = data[0]
+    if not isinstance(row, dict):
+        reason = "row_missing_or_unrecognized_shape"
+        return {"data_type": type(data).__name__, "row_fields": [], "symbol": None,
+                "bid": None, "ask": None, "time": None, "reason": reason}
+
+    payload_symbol = row.get("symbol")
+    normalized_payload_symbol = str(payload_symbol or "").strip().upper().replace("-", "").replace("_", "")
+    bid = row.get("bidPrice") or row.get("bid_price") or row.get("bid")
+    ask = row.get("askPrice") or row.get("ask_price") or row.get("ask")
+    quote_time = row.get("time") or row.get("timestamp") or row.get("T")
+    if normalized_payload_symbol and normalized_payload_symbol != target:
+        reason = "symbol_mismatch"
+    else:
+        try:
+            bid_num, ask_num = float(bid or 0), float(ask or 0)
+            if not math.isfinite(bid_num) or not math.isfinite(ask_num) or bid_num <= 0 or ask_num <= 0:
+                reason = "invalid_or_zero_bid_ask"
+            elif ask_num < bid_num:
+                reason = "crossed_book_ask_below_bid"
+            elif not isinstance(resp, dict) or resp.get("code") != 0:
+                reason = f"response_code_rejected:{resp.get('code') if isinstance(resp, dict) else 'non_dict'}"
+            else:
+                reason = "parser_rejected_other_condition"
+        except (TypeError, ValueError, OverflowError):
+            reason = "non_numeric_bid_ask"
+    return {"data_type": type(data).__name__, "row_fields": sorted(row.keys()),
+            "symbol": payload_symbol, "bid": bid, "ask": ask, "time": quote_time,
+            "reason": reason}
+
+
+
 def get_execution_quote(
     symbol: str, *, min_interval_sec: float | None = None,
     reference_price: float | None = None, timeout_sec: float | None = None,
@@ -3310,20 +3364,13 @@ def get_execution_quote(
 
         parsed = _parse_top_of_book_payload(resp, bx, "bookTicker")
         if parsed is None:
-            data = resp.get("data") if isinstance(resp, dict) else None
-            if isinstance(data, dict):
-                nested = data.get("book_ticker") or data.get("bookTicker")
-                row_keys = sorted(nested.keys()) if isinstance(nested, dict) else sorted(data.keys())
-                data_type = "dict"
-            elif isinstance(data, list):
-                row_keys = sorted(data[0].keys()) if data and isinstance(data[0], dict) else []
-                data_type = "list"
-            else:
-                row_keys = []
-                data_type = type(data).__name__
+            diag = _book_ticker_reject_diagnostics(resp, bx)
             log.warning(
-                "[EXEC_QUOTE_REJECT] %s | bookTicker | payload_unparseable code=%s data_type=%s row_fields=%s",
-                bx, resp.get("code") if isinstance(resp, dict) else None, data_type, row_keys,
+                "[EXEC_QUOTE_REJECT] %s | bookTicker | payload_unparseable code=%s data_type=%s "
+                "reject_reason=%s row_fields=%s payload_symbol=%s bid=%s ask=%s time=%s",
+                bx, resp.get("code") if isinstance(resp, dict) else None,
+                diag["data_type"], diag["reason"], diag["row_fields"], diag["symbol"],
+                diag["bid"], diag["ask"], diag["time"],
             )
         if parsed is not None:
             bid, ask, quote_time = parsed
@@ -5073,6 +5120,7 @@ def ensure_directional_protection(
             "side": "SELL" if direction == "LONG" else "BUY",
             "positionSide": position_side_param(direction),
             "type": "TAKE_PROFIT_MARKET",
+            "workingType": "MARK_PRICE",
             "stopPrice": _format_price(tp_price, price_precision),
             "quantity": _format_qty(tp_qty, precision),
             "clientOrderId": client_order_id,

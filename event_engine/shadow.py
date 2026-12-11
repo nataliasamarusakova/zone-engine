@@ -102,12 +102,18 @@ def _parse_ts(value: Any) -> pd.Timestamp | None:
 
 
 def _timestamp_series_to_utc(series: pd.Series) -> pd.Series:
-    """Normalize ISO and epoch ns/us/ms/s values without pandas nanosecond inference."""
+    """Normalize homogeneous or mixed ISO/epoch timestamp columns safely.
+
+    Research history merges persisted ISO timestamps with freshly fetched
+    Binance epoch-millisecond close_time values. Passing that mixed object
+    series directly to pandas makes integers look like epoch nanoseconds.
+    Parse numeric values by magnitude and ISO values independently.
+    """
     if pd.api.types.is_datetime64_any_dtype(series):
         return pd.to_datetime(series, utc=True, errors="coerce")
+
     numeric = pd.to_numeric(series, errors="coerce")
-    ratio = float(numeric.notna().mean()) if len(series) else 0.0
-    if ratio >= 0.99:
+    if numeric.notna().all() and len(series):
         finite = numeric.dropna().abs()
         magnitude = float(finite.median()) if not finite.empty else 0.0
         unit = (
@@ -118,7 +124,31 @@ def _timestamp_series_to_utc(series: pd.Series) -> pd.Series:
         )
         if unit is not None:
             return pd.to_datetime(numeric, unit=unit, utc=True, errors="coerce")
-    return pd.to_datetime(series, utc=True, errors="coerce")
+
+    # Mixed columns must be parsed element-by-element: pandas' mixed object
+    # inference does not preserve the epoch unit of integer values.
+    def _one(value: Any) -> pd.Timestamp:
+        if value is None or (isinstance(value, float) and math.isnan(value)):
+            return pd.NaT
+        try:
+            raw_numeric = pd.to_numeric(value, errors="coerce")
+            if pd.notna(raw_numeric):
+                number = float(raw_numeric)
+                magnitude = abs(number)
+                unit = (
+                    "ns" if magnitude >= 1e17 else
+                    "us" if magnitude >= 1e14 else
+                    "ms" if magnitude >= 1e11 else
+                    "s" if magnitude >= 1e8 else None
+                )
+                if unit is None:
+                    return pd.NaT
+                return pd.to_datetime(number, unit=unit, utc=True, errors="coerce")
+            return pd.to_datetime(value, utc=True, errors="coerce")
+        except (TypeError, ValueError, OverflowError):
+            return pd.NaT
+
+    return pd.Series((_one(value) for value in series), index=series.index, dtype="datetime64[ns, UTC]")
 
 
 def _closed_5m(df: pd.DataFrame | None, entry_ts: pd.Timestamp) -> pd.DataFrame:
