@@ -30,7 +30,8 @@ BOX_WIDTH = 2.5
 STRATEGY_VERSION = (
     "zone-midpoint-v5-5m-visit-no-zone-age-limit-stop10-"
     f"tp1-{TP1_PCT:g}-{TP1_FRACTION * 100:g}pct-"
-    f"tp2-{TP2_PCT:g}-{TP2_FRACTION * 100:g}pct-2tp-be-on-tp1"
+    f"tp2-{TP2_PCT:g}-{TP2_FRACTION * 100:g}pct-2tp-be-on-tp1-"
+    "demand-short-supply-long"
 )
 
 MIN_BARS = 70
