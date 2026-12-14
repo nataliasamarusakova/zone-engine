@@ -478,7 +478,7 @@ def test_zone_forensics_and_be_retry_keep_the_state_they_report():
     assert strict_load < position_mode_check < reconciliation_call < trust_mark
     assert "BLOCKED_PRIVATE_PREFLIGHT" in run_source
     assert "signal_zone_state = _signal_zone_state_snapshot(state, zs)" in run_source
-    assert "_build_5m_zone_signal(symbol, direction, zone, bar, prev, df_1h, demand, supply, signal_zone_state, df_5m=x)" in run_source
+    assert "signal_zone_state, df_5m=x, zone_kind=zone_kind" in run_source
     retry_branch = tracker_source.split('if retry_status in {"created", "created_cleanup_pending"}:', 1)[1].split("elif retry_status", 1)[0]
     for key in ("be_trigger_ts", "be_trigger_peak_r", "be_trigger_rule", "be_trigger_price"):
         assert f'trade["{key}"]' in retry_branch

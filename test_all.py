@@ -179,7 +179,8 @@ def test_strategy_snapshot_contains_entry_context_and_exit_rules():
     assert sig.STRATEGY_VERSION == (
         "zone-midpoint-v5-5m-visit-no-zone-age-limit-stop10-"
         f"tp1-{sig.TP1_PCT:g}-{sig.TP1_FRACTION * 100:g}pct-"
-        f"tp2-{sig.TP2_PCT:g}-{sig.TP2_FRACTION * 100:g}pct-2tp-be-on-tp1"
+        f"tp2-{sig.TP2_PCT:g}-{sig.TP2_FRACTION * 100:g}pct-2tp-be-on-tp1-"
+        "demand-short-supply-long"
     )
     import run_once
     setup = run_once._build_setup({
@@ -3778,7 +3779,7 @@ def test_5m_zone_visit_rearms_only_after_closed_bar_exits_far_edge_then_allows_n
     vals = [
         (108, 109, 104, 106),  # first midpoint touch
         (106, 108, 103, 106),  # same visit/chop
-        (109, 112, 108, 111),  # close beyond top -> rearm
+        (99, 99.5, 98, 99),  # close beyond demand far edge -> rearm
         (112, 113, 104, 105),  # new visit midpoint touch
         (105, 108, 102, 106),  # same visit
     ]
@@ -3851,7 +3852,7 @@ def test_5m_first_processed_bar_is_not_suppressed_by_unprocessed_history_touch(m
     assert len(sigs) == 1
     assert sigs[0]["trigger"]["type"] == "ZONE_TOUCH_5M"
     assert sigs[0]["trigger_bar_time"] == pd.Timestamp(bars[1]["timestamp"], unit="ms", tz="UTC").isoformat()
-    assert state["zones"]["DEMAND:START:0"]["state"] == "LOCKED"
+    assert state["zones"]["DEMAND:START:0"]["state"] == "ARMED"
 
 
 def test_5m_pending_event_is_reused_for_retry_without_new_event_id(monkeypatch):
@@ -3937,9 +3938,9 @@ def test_5m_rearm_bar_that_also_crosses_midpoint_does_not_create_same_bar_reentr
     zone = {"start": 0, "top": 110.0, "btm": 100.0, "poi": 105.0}
     bars = [
         {"timestamp": int(t0.timestamp()*1000), "open": 107, "high": 108, "low": 104, "close": 106, "volume": 10},
-        {"timestamp": int((t0+pd.Timedelta(minutes=5)).timestamp()*1000), "open": 106, "high": 112, "low": 104, "close": 111, "volume": 10},
-        {"timestamp": int((t0+pd.Timedelta(minutes=10)).timestamp()*1000), "open": 112, "high": 113, "low": 104, "close": 105, "volume": 10},
-        {"timestamp": int((t0+pd.Timedelta(minutes=15)).timestamp()*1000), "open": 112, "high": 114, "low": 111, "close": 112, "volume": 10},
+        {"timestamp": int((t0+pd.Timedelta(minutes=5)).timestamp()*1000), "open": 106, "high": 112, "low": 98, "close": 99, "volume": 10},
+        {"timestamp": int((t0+pd.Timedelta(minutes=10)).timestamp()*1000), "open": 100, "high": 113, "low": 104, "close": 105, "volume": 10},
+        {"timestamp": int((t0+pd.Timedelta(minutes=15)).timestamp()*1000), "open": 105, "high": 106, "low": 98, "close": 99, "volume": 10},
     ]
     df1h = pd.DataFrame([{"timestamp": now-pd.Timedelta(hours=12-i), "open":100, "high":111, "low":99, "close":105, "volume":100, "atr50":2.0} for i in range(12)])
     sigs, state, _ = _process_5m_zone_visits("TEST-USDT", bars, [zone], [], df1h, None, set(), set())

@@ -1093,6 +1093,8 @@ def _build_5m_zone_signal(
     supply: list[dict[str, Any]],
     zone_state: dict[str, Any],
     df_5m: pd.DataFrame | None = None,
+    *,
+    zone_kind: str | None = None,
 ) -> dict[str, Any]:
     """Build an execution-ready signal from the configured 5m touch of an existing 1H zone."""
     top = float(zone["top"])
@@ -1129,7 +1131,12 @@ def _build_5m_zone_signal(
     tp1 = entry * (1.0 + TP1_PCT / 100.0) if direction == "LONG" else entry * (1.0 - TP1_PCT / 100.0)
     tp2 = entry * (1.0 + TP2_PCT / 100.0) if direction == "LONG" else entry * (1.0 - TP2_PCT / 100.0)
     trigger_ts_ms = int(ts.timestamp() * 1000)
-    zone_copy = {**zone, "kind": "DEMAND" if direction == "LONG" else "SUPPLY"}
+    resolved_zone_kind = str(
+        zone_kind or zone.get("kind") or ("DEMAND" if direction == "LONG" else "SUPPLY")
+    ).upper()
+    if resolved_zone_kind not in {"DEMAND", "SUPPLY"}:
+        raise ValueError(f"invalid_zone_kind={resolved_zone_kind or 'missing'}")
+    zone_copy = {**zone, "kind": resolved_zone_kind}
     prev_ts = _coerce_utc_timestamp(prev_bar.get("timestamp")) if prev_bar is not None and hasattr(prev_bar, "get") else None
     prev_bar_dict = {
         "timestamp": prev_ts.isoformat() if prev_ts is not None else None,
@@ -1442,16 +1449,16 @@ def _process_5m_zone_visits(
 
     active_zone_map: dict[str, tuple[str, dict[str, Any]]] = {}
     for z in demand:
-        active_zone_map[_zone_visit_key(z, "DEMAND")] = ("LONG", z)
+        active_zone_map[_zone_visit_key(z, "DEMAND")] = ("SHORT", z)
     for z in supply:
-        active_zone_map[_zone_visit_key(z, "SUPPLY")] = ("SHORT", z)
+        active_zone_map[_zone_visit_key(z, "SUPPLY")] = ("LONG", z)
 
     if diagnostics is not None:
         for zone_key, (direction, zone) in active_zone_map.items():
             top = float(zone["top"]); bottom = float(zone["btm"]); midpoint = (top + bottom) / 2.0
             diagnostics["zones"][zone_key] = {
                 "direction": direction,
-                "kind": "DEMAND" if direction == "LONG" else "SUPPLY",
+                "kind": zone_key.split(":", 1)[0],
                 "start_idx": int(zone.get("start", -1)),
                 "top": top,
                 "bottom": bottom,
@@ -1652,7 +1659,8 @@ def _process_5m_zone_visits(
                 zdiag["touch_timestamps"].append(bar_ts.isoformat())
             # Ambiguous overlap is a no-trade state; still record the visit so it
             # cannot create repeated directional attempts while price oscillates.
-            if direction == "LONG":
+            zone_kind = zone_key.split(":", 1)[0]
+            if zone_kind == "DEMAND":
                 opposite_touch = any(float(bar["low"]) <= float(z["top"]) and float(bar["high"]) >= float(z["btm"]) for z in supply)
             else:
                 opposite_touch = any(float(bar["low"]) <= float(z["top"]) and float(bar["high"]) >= float(z["btm"]) for z in demand)
@@ -1751,7 +1759,10 @@ def _process_5m_zone_visits(
                 # but let the freshly-mutated persisted visit state `zs` win for
                 # first_touch_ts / visit_id / touch_count in the signal snapshot.
                 signal_zone_state = _signal_zone_state_snapshot(state, zs)
-                signal = _build_5m_zone_signal(symbol, direction, zone, bar, prev, df_1h, demand, supply, signal_zone_state, df_5m=x)
+                signal = _build_5m_zone_signal(
+                    symbol, direction, zone, bar, prev, df_1h, demand, supply,
+                    signal_zone_state, df_5m=x, zone_kind=zone_kind,
+                )
             except ValueError as exc:
                 reason = str(exc)
                 zs.update({"state": "LOCKED", "lock_reason": reason, "trigger_event_id": None})
