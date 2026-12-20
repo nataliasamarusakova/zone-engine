@@ -1958,11 +1958,13 @@ def test_server_time_offset_function_exists(monkeypatch):
 
 def test_zone_entry_filters_are_configured_safely():
     from event_engine import signals as sig
+    import run_once
     assert not hasattr(sig, "MAX_ZONE_AGE_BARS")
     assert sig.MAX_SIGNAL_RISK_PCT == 10.00
     assert sig.MIN_STRUCTURE_ROOM_R == 1.20
     assert sig.REQUIRE_DIRECTIONAL_CANDLE is False
-    assert sig.REQUIRE_STRUCTURE_OBSTACLE is False
+    assert sig.REQUIRE_STRUCTURE_OBSTACLE is True
+    assert run_once.REQUIRE_STRUCTURE_OBSTACLE is True
 
 
 def test_old_active_zone_is_not_rejected_by_zone_age():
@@ -3743,6 +3745,7 @@ def test_5m_zone_visit_locks_after_midpoint_touch_and_does_not_retrigger_in_chop
     import pandas as pd
     import run_once
     from run_once import _process_5m_zone_visits
+    monkeypatch.setattr(run_once, "REQUIRE_STRUCTURE_OBSTACLE", False)
     monkeypatch.setattr(run_once, "MIN_STRUCTURE_ROOM_R", 0.0)
     monkeypatch.setattr(run_once, "MAX_5M_TRIGGER_AGE_MINUTES", 60.0)
 
@@ -3769,6 +3772,7 @@ def test_5m_zone_visit_rearms_only_after_closed_bar_exits_far_edge_then_allows_n
     import pandas as pd
     import run_once
     from run_once import _process_5m_zone_visits
+    monkeypatch.setattr(run_once, "REQUIRE_STRUCTURE_OBSTACLE", False)
     monkeypatch.setattr(run_once, "MAX_5M_TRIGGER_AGE_MINUTES", 60.0)
     monkeypatch.setattr(run_once, "INITIAL_5M_TRIGGER_LOOKBACK_MINUTES", 60.0)
 
@@ -3859,6 +3863,7 @@ def test_5m_pending_event_is_reused_for_retry_without_new_event_id(monkeypatch):
     import pandas as pd
     import run_once
     from run_once import _process_5m_zone_visits
+    monkeypatch.setattr(run_once, "REQUIRE_STRUCTURE_OBSTACLE", False)
     monkeypatch.setattr(run_once, "MIN_STRUCTURE_ROOM_R", 0.0)
     monkeypatch.setattr(run_once, "MAX_5M_TRIGGER_AGE_MINUTES", 60.0)
 
@@ -3907,6 +3912,7 @@ def test_5m_prior_closed_bar_touch_remains_actionable_when_current_bar_no_longer
     import pandas as pd
     import run_once
     from run_once import _process_5m_zone_visits
+    monkeypatch.setattr(run_once, "REQUIRE_STRUCTURE_OBSTACLE", False)
 
     monkeypatch_now = pd.Timestamp.now(tz="UTC").floor("5min")
     t0 = monkeypatch_now - pd.Timedelta(minutes=10)
@@ -3931,6 +3937,7 @@ def test_5m_rearm_bar_that_also_crosses_midpoint_does_not_create_same_bar_reentr
     import pandas as pd
     import run_once
     from run_once import _process_5m_zone_visits
+    monkeypatch.setattr(run_once, "REQUIRE_STRUCTURE_OBSTACLE", False)
     monkeypatch.setattr(run_once, "INITIAL_5M_TRIGGER_LOOKBACK_MINUTES", 60.0)
     monkeypatch.setattr(run_once, "MAX_5M_TRIGGER_AGE_MINUTES", 60.0)
     now = pd.Timestamp.now(tz="UTC").floor("5min")
@@ -3957,6 +3964,7 @@ def test_5m_touch_freshness_uses_trigger_close_not_open(monkeypatch):
     import pandas as pd
     import run_once
     from run_once import _process_5m_zone_visits
+    monkeypatch.setattr(run_once, "REQUIRE_STRUCTURE_OBSTACLE", False)
 
     wall_now = pd.Timestamp.now(tz="UTC")
     floored_now = wall_now.floor("5min")
@@ -3986,6 +3994,7 @@ def test_5m_stale_touch_does_not_lock_zone(monkeypatch):
     import pandas as pd
     import run_once
     from run_once import _process_5m_zone_visits
+    monkeypatch.setattr(run_once, "REQUIRE_STRUCTURE_OBSTACLE", False)
     monkeypatch.setattr(run_once, "INITIAL_5M_TRIGGER_LOOKBACK_MINUTES", 60.0)
     monkeypatch.setattr(run_once, "MAX_5M_TRIGGER_AGE_MINUTES", 5.0)
     now = pd.Timestamp.now(tz="UTC").floor("5min")
@@ -4050,6 +4059,7 @@ def test_5m_zone_diagnostics_capture_window_and_processed_reasons(monkeypatch):
     import pandas as pd
     import run_once
     from run_once import _process_5m_zone_visits
+    monkeypatch.setattr(run_once, "REQUIRE_STRUCTURE_OBSTACLE", False)
     monkeypatch.setattr(run_once, "INITIAL_5M_TRIGGER_LOOKBACK_MINUTES", 60.0)
     monkeypatch.setattr(run_once, "MAX_5M_TRIGGER_AGE_MINUTES", 60.0)
     monkeypatch.setattr(run_once, "ZONE_TRIGGER_MODE", "zone")
@@ -5911,6 +5921,7 @@ def test_live_owner_conflict_check_missing_state_fails_closed(tmp_path, monkeypa
 
 def test_execute_new_position_state_race_during_owner_check_blocks_before_order(monkeypatch):
     import run_once
+    monkeypatch.setattr(run_once, "REQUIRE_STRUCTURE_OBSTACLE", False)
     signal = {
         "event_id": "EVT_STATE_RACE",
         "symbol": "AAA-USDT",
